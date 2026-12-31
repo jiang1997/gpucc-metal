@@ -337,7 +337,8 @@ std::vector<uint32_t> export_decl_tu_to_arm64_builder(
     uint32_t tu,
     const MetalTokenStreamSoA& ts,
     GpuArm64Builder& builder,
-    uint32_t* out_bss_size)
+    uint32_t* out_bss_size,
+    bool emit_elf64)
 {
     std::vector<uint32_t> map;
     if (tu >= out.num_tus) return map;
@@ -367,7 +368,7 @@ std::vector<uint32_t> export_decl_tu_to_arm64_builder(
         } else {
             link = OBJ_LINK_LOCAL;
         }
-        bool underscore = ((s.asm_name_len == 0u || s.is_alias != 0u) && s.is_synth_name == 0u);
+        bool underscore = (!emit_elf64 && (s.asm_name_len == 0u || s.is_alias != 0u) && s.is_synth_name == 0u);
         uint32_t value = 0u;
         if (sec != OBJ_SEC_TEXT && sec != OBJ_SEC_UNDEF) value = (uint32_t)s.val;
         uint32_t bs = builder.add_sym(name.c_str(), sec, link, underscore, value);

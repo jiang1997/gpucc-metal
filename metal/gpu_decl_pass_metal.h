@@ -149,6 +149,7 @@ std::vector<uint32_t> export_decl_tu_to_arm64_builder(
     uint32_t tu,
     const MetalTokenStreamSoA& ts,
     GpuArm64Builder& builder,
-    uint32_t* out_bss_size = nullptr);
+    uint32_t* out_bss_size = nullptr,
+    bool emit_elf64 = false);
 
 #endif // __OBJC__

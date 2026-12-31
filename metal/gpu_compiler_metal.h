@@ -20,6 +20,9 @@ struct GpuccCompileOptions {
     bool compile_only = false;
     bool emit_profile = false;
     bool unsigned_char = false;
+    bool emit_elf64 = false;
+    bool pic = false;
+    bool nostdinc = false;
     std::vector<std::string> link_args;
 };
 

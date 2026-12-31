@@ -108,16 +108,20 @@ bool run_gpu_func_codegen_metal(
                 body_bytes = (ts.d_off[fj.body_end] - ts.d_off[fj.body_start]) +
                              ts.d_len[fj.body_end];
             }
+            uint32_t asm_sites = 0u;
+            for (uint32_t ti = fj.body_start; ti <= fj.body_end && ti < ts.total_tokens; ti++) {
+                if (ts.d_kind[ti] == TK_ASM) asm_sites++;
+            }
             uint32_t op_cap = 512u + ntok * 24u;
             uint32_t ro_cap = 512u + ntok * 4u + body_bytes;
             uint32_t static_cap = 8u + ntok / 16u;
-            uint32_t sinit_cap = 256u + ntok * 4u + body_bytes / 2u;
+            uint32_t sinit_cap = 512u + ntok * 6u + body_bytes / 2u + asm_sites * 64u;
             uint32_t srel_cap = 64u + ntok / 2u;
             uint32_t ltype_cap = 48u + ntok / 2u;
             uint32_t lfield_cap = 64u + ntok / 8u;
             uint32_t lparam_cap = 128u + ntok / 4u;
             uint32_t rosym_cap = 16u + ntok / 2u;
-            uint32_t extsym_cap = 16u;
+            uint32_t extsym_cap = 64u + ntok / 4u;
 
             s.op_base = (uint32_t)op_total;         s.op_cap = op_cap;
             s.ro_base = (uint32_t)ro_total;         s.ro_cap = ro_cap;

@@ -238,12 +238,21 @@ struct MetalMachoOutput {
     uint32_t total_label_count = 0;
     uint32_t total_obj_bytes = 0;
 
+    // Optional per-TU merged object bytes (populated only when a TU uses inline/file-scope asm).
+    std::vector<std::vector<uint8_t>> override_objs;
+
     const uint8_t* obj_ptr(uint32_t tu) const {
+        if (tu < (uint32_t)override_objs.size() && !override_objs[tu].empty()) {
+            return override_objs[tu].data();
+        }
         const uint32_t* offs = obj_offsets.ptr<uint32_t>();
         const uint8_t* base = (const uint8_t*)obj_buf.raw();
         return base + offs[tu];
     }
     uint32_t obj_size(uint32_t tu) const {
+        if (tu < (uint32_t)override_objs.size() && !override_objs[tu].empty()) {
+            return (uint32_t)override_objs[tu].size();
+        }
         const uint32_t* offs = obj_offsets.ptr<uint32_t>();
         return offs[tu + 1u] - offs[tu];
     }
@@ -259,7 +268,8 @@ bool run_gpu_arm64_macho_metal(
     double* out_lower_gpu_ms = nullptr,
     double* out_macho_gpu_ms = nullptr,
     double* out_wall_ms = nullptr,
-    std::string* out_error = nullptr);
+    std::string* out_error = nullptr,
+    bool emit_elf64 = false);
 
 // Zero-copy variant: when external_ops_buf != nil, ops are read directly from
 // that unified-memory MTLBuffer (in-place remapped by k_cg_remap_ops_metal)
@@ -274,7 +284,8 @@ bool run_gpu_arm64_macho_metal_direct(
     double* out_lower_gpu_ms = nullptr,
     double* out_macho_gpu_ms = nullptr,
     double* out_wall_ms = nullptr,
-    std::string* out_error = nullptr);
+    std::string* out_error = nullptr,
+    bool emit_elf64 = false);
 
 // Writes the tu_idx-th generated Mach-O object file to disk.
 bool write_macho_file(const MetalMachoOutput& out, uint32_t tu_idx, const std::string& path);

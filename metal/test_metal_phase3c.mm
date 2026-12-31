@@ -66,6 +66,95 @@ static std::string sh_quote(const std::string& s) {
     return out;
 }
 
+// Returns true if readelf -s output has a symbol line ending in `name`
+// that also contains `must`. `name` must be followed by a whitespace column end.
+static bool readelf_sym_line_has(const std::string& out, const std::string& name,
+                                 const std::string& must)
+{
+    size_t pos = 0;
+    while (pos < out.size()) {
+        size_t eol = out.find('\n', pos);
+        std::string line = out.substr(pos, (eol == std::string::npos ? out.size() : eol) - pos);
+        pos = (eol == std::string::npos) ? out.size() : eol + 1;
+        if (line.size() > name.size() &&
+            line.compare(line.size() - name.size(), name.size(), name) == 0 &&
+            line[line.size() - name.size() - 1] == ' ' &&
+            line.find(must) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string readelf_func_sym_value(const std::string& out, const std::string& name,
+                                          bool* found)
+{
+    *found = false;
+    size_t pos = 0;
+    while (pos < out.size()) {
+        size_t eol = out.find('\n', pos);
+        std::string line = out.substr(pos, (eol == std::string::npos ? out.size() : eol) - pos);
+        pos = (eol == std::string::npos) ? out.size() : eol + 1;
+        if (line.find(" FUNC ") == std::string::npos) continue;
+        if (line.find(" UND ") != std::string::npos) continue;
+        if (line.size() <= name.size()) continue;
+        if (line.compare(line.size() - name.size(), name.size(), name) != 0) continue;
+        if (line[line.size() - name.size() - 1] != ' ') continue;
+        size_t p0 = line.find_first_not_of(' ');
+        if (p0 == std::string::npos) continue;
+        size_t p1 = line.find_first_of(' ', p0);
+        if (p1 == std::string::npos) continue;
+        size_t v0 = line.find_first_not_of(' ', p1);
+        if (v0 == std::string::npos) continue;
+        size_t v1 = line.find_first_of(' ', v0);
+        *found = true;
+        return line.substr(v0, (v1 == std::string::npos) ? std::string::npos : (v1 - v0));
+    }
+    return std::string();
+}
+
+// Assemble a tiny ELF64 boot stub, link `objs` into a kernel and boot it under QEMU.
+static CmdResult elf64_build_and_run_qemu(const std::string& dir, const std::string& tag,
+                                          const std::vector<std::string>& objs,
+                                          bool* out_link_ok)
+{
+    CmdResult r;
+    if (out_link_ok) *out_link_ok = false;
+    std::string boot_s = dir + "/" + tag + "_boot.S";
+    std::string boot_o = dir + "/" + tag + "_boot.o";
+    std::string ld_s = dir + "/" + tag + "_link.ld";
+    std::string elf = dir + "/" + tag + ".elf";
+    if (!write_text(boot_s,
+        ".section .text.boot, \"ax\"\n.globl _start\n_start:\n"
+        "  adrp x0, _stack_top\n  add x0, x0, :lo12:_stack_top\n  mov sp, x0\n"
+        "  bl kernel_main\n1: wfi\n  b 1b\n")) {
+        r.output = "write boot.S failed";
+        return r;
+    }
+    if (!write_text(ld_s,
+        "ENTRY(_start)\nSECTIONS {\n  . = 0x40080000;\n"
+        "  .text : { *(.text.boot) *(.text*) }\n"
+        "  .rodata : ALIGN(16) { *(.rodata*) }\n"
+        "  .data : ALIGN(16) { *(.data*) }\n"
+        "  .bss : ALIGN(16) { *(.bss*) *(COMMON) }\n"
+        "  . = ALIGN(16); . += 65536; _stack_top = .;\n}\n")) {
+        r.output = "write linker.ld failed";
+        return r;
+    }
+    CmdResult asr = run_cmd("/opt/homebrew/bin/aarch64-elf-as " + sh_quote(boot_s) +
+                            " -o " + sh_quote(boot_o) + " 2>&1");
+    if (asr.exit_code != 0) { r.output = "as: " + asr.output; return r; }
+    std::string lcmd = "/opt/homebrew/bin/aarch64-elf-ld -T " + sh_quote(ld_s) +
+                       " " + sh_quote(boot_o);
+    for (const auto& o : objs) lcmd += " " + sh_quote(o);
+    lcmd += " -o " + sh_quote(elf) + " 2>&1";
+    CmdResult ldr = run_cmd(lcmd);
+    if (ldr.exit_code != 0) { r.exit_code = ldr.exit_code; r.output = "ld: " + ldr.output; return r; }
+    if (out_link_ok) *out_link_ok = true;
+    return run_cmd("/opt/homebrew/bin/qemu-system-aarch64 -M virt -cpu cortex-a72 -m 128M -nographic -kernel " +
+                   sh_quote(elf) + " 2>&1");
+}
+
 static std::string make_work_dir() {
     const char* tmp = getenv("TMPDIR");
     std::string base = tmp && *tmp ? tmp : "/tmp";
@@ -1498,6 +1587,552 @@ int main(void) {
     }
 }
 
+static void run_test16_elf64_and_inline_asm() {
+    printf("\n=== Test 16: ARM64 Extended Inline Asm + GPU ELF64 + QEMU EL1 Kernel Boot ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    // 16a: Native Apple M4 Mach-O ARM64 Inline Asm Torture Suite
+    std::string asm_c = dir + "/asm_torture_arm64.c";
+    std::string asm_exe = dir + "/asm_torture_arm64";
+    const char* asm_src = R"C(
+#include <stdio.h>
+#include <stdint.h>
+
+asm(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl _file_scope_add42\n"
+    "_file_scope_add42:\n"
+    "  add x0, x0, #42\n"
+    "  ret\n"
+);
+asm(
+    ".data\n"
+    ".globl _octal_txt\n"
+    "_octal_txt:\n"
+    ".asciz \042hi\042\n"
+    ".text\n"
+);
+extern long file_scope_add42(long x);
+extern const char octal_txt[];
+static uint64_t g_cnt = 100;
+static int callee_fn(int x) { return x * 5; }
+int g_neg_res = 0;
+static int g_iamp_target = 77;
+
+#define read_cntvct() ({ uint64_t __v; asm volatile("mrs %0, cntvct_el0" : "=r"(__v)); __v; })
+
+static uint32_t cas32(uint32_t *ptr, uint32_t expected, uint32_t desired) {
+    uint32_t old, st;
+    asm volatile(
+        "1:\n\t"
+        "ldaxr %w[old], %[mem]\n\t"
+        "cmp   %w[old], %w[exp]\n\t"
+        "b.ne  2f\n\t"
+        "stlxr %w[st], %w[des], %[mem]\n\t"
+        "cbnz  %w[st], 1b\n\t"
+        "2:\n\t"
+        : [old] "=&r"(old), [st] "=&r"(st), [mem] "+Q"(*ptr)
+        : [exp] "r"(expected), [des] "r"(desired)
+        : "cc", "memory"
+    );
+    return old;
+}
+
+static int test_goto(int flag) {
+    asm volatile goto("cbnz %w[f], %l[taken]" : : [f] "r"(flag) : "cc" : taken);
+    return 10;
+taken:
+    return 20;
+}
+
+static int x19_clobber_test(void) {
+    int a = 1234, o1 = 0, o2 = 0;
+    asm volatile(
+        "mov x19, #0x999\n\t"
+        "mov %w[o1], %w[a]\n\t"
+        "add %w[o2], %w[a], #5\n\t"
+        : [o1] "=&r"(o1), [o2] "=&r"(o2)
+        : [a] "r"(a)
+        : "x19", "memory");
+    // Odd saved_regs count including x28 ({19, 20, 28}): must pad with distinct reg, not x28!
+    uint64_t r28 = 7;
+    asm volatile("mov x28, #35\n\tadd %0, %0, x28" : "+r"(r28) : : "x28", "memory");
+    return (o1 == 1234 && o2 == 1239 && r28 == 42) ? 0 : 1;
+}
+
+static int x20_clobber_test(void) {
+    int x = 100;
+    asm volatile(
+        "add %w[x], %w[x], #1\n\t"
+        "mov x20, #0x555\n\t"
+        : [x] "+r"(x)
+        :
+        : "x0","x1","x2","x3","x4","x5","x6","x7",
+          "x8","x9","x10","x11","x12","x13","x14","x15",
+          "x19","x20","memory");
+    return (x == 101) ? 0 : 1;
+}
+
+static int i_amp_test(void) {
+    long p = 0;
+    asm volatile("adrp %x[out], %c[sym]@PAGE\n\tadd %x[out], %x[out], %c[sym]@PAGEOFF"
+                 : [out] "=r"(p) : [sym] "i"(&g_iamp_target) : "memory");
+    return (p == (long)&g_iamp_target) ? 0 : 1;
+}
+
+static int ir_test(void) {
+    int out = 0;
+    asm volatile("add %w[o], %w[c], %w[c]" : [o] "=r"(out) : [c] "Ir"(74565));
+    return (out == 149130) ? 0 : 1;
+}
+
+static int neg_imm_test(void) {
+    asm volatile("mov x9, %n0\n\tadrp x10, _g_neg_res@PAGE\n\tadd x10, x10, _g_neg_res@PAGEOFF\n\tstr w9, [x10]"
+                 : : "i"(42) : "x9", "x10", "memory");
+    return (g_neg_res == -42) ? 0 : 1;
+}
+
+static int goto_inout_test(int flag) {
+    int v = flag;
+    asm volatile goto("cbnz %w[v], %l2" : [v] "+r"(v) : : "cc" : taken);
+    return 10;
+taken:
+    return 20;
+}
+
+static int many_empty_asm_test(void) {
+    int x = 7;
+    asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm("");
+    asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm("");
+    asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm("");
+    asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm("");
+    asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm("");
+    asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm(""); asm("");
+    return x + 1;
+}
+
+int main(void) {
+    if (file_scope_add42(100) != 142) return 1;
+    uint64_t a = 10, b = 32, out = 0;
+    asm volatile("add %[acc], %[acc], %[rhs]" : [acc] "=r"(out) : "0"(a), [rhs] "r"(b));
+    if (out != 42) return 2;
+    uint64_t x = 7;
+    asm volatile("add %0, %0, %1" : "+r"(x) : "i"(15));
+    if (x != 22) return 3;
+    uint64_t v = 0x1122334455667788ULL, hi = 0;
+    uint32_t lo = 0;
+    asm volatile("mov %w[d32], %w[s]\n\tlsr %x[d64], %x[s], #32"
+                 : [d32] "=r"(lo), [d64] "=r"(hi) : [s] "r"(v));
+    if (lo != 0x55667788u || hi != 0x11223344ULL) return 4;
+    uint64_t t1 = read_cntvct();
+    asm volatile("isb" ::: "memory");
+    if (read_cntvct() < t1) return 5;
+    uint64_t r = 99;
+    asm volatile("mov x21, #1234\n\tadd %0, %0, x21" : "+r"(r) : : "x21", "x22", "memory");
+    if (r != 1333) return 6;
+    asm volatile("ldr x9, %0\n\tadd x9, x9, #23\n\tstr x9, %0" : "+m"(g_cnt) : : "x9", "memory");
+    if (g_cnt != 123) return 7;
+    uint32_t tgt = 10;
+    if (cas32(&tgt, 10, 99) != 10 || tgt != 99) return 8;
+    if (cas32(&tgt, 10, 55) != 99 || tgt != 99) return 9;
+    if (test_goto(0) != 10 || test_goto(1) != 20) return 10;
+    int cr1 = 0, cr2 = 0;
+    asm volatile("b 1f\n.Lu_%=:\n1:\n\tmov w0, #9\n\tbl %c[fn]\n\tmov %w[ret], w0"
+                 : [ret] "=r"(cr1) : [fn] "i"(callee_fn)
+                 : "x0","x1","x2","x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","memory");
+    asm volatile("b 1f\n.Lu_%=:\n1:\n\tmov w0, #11\n\tbl %c[fn]\n\tmov %w[ret], w0"
+                 : [ret] "=r"(cr2) : [fn] "i"(callee_fn)
+                 : "x0","x1","x2","x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","memory");
+    if (cr1 != 45 || cr2 != 55) return 11;
+    if (x19_clobber_test() != 0) return 12;
+    if (x20_clobber_test() != 0) return 13;
+    if (i_amp_test() != 0) return 14;
+    if (ir_test() != 0) return 15;
+    if (neg_imm_test() != 0) return 16;
+    if (goto_inout_test(0) != 10 || goto_inout_test(1) != 20) return 17;
+    if (many_empty_asm_test() != 8) return 18;
+    if (octal_txt[0] != 'h' || octal_txt[1] != 'i' || octal_txt[2] != 0) return 19;
+    printf("T16A ASM PASS\n");
+    return 0;
+}
+)C";
+    check(write_text(asm_c, asm_src), "t16a: write arm64 inline asm test");
+    CmdResult ac = run_cmd(sh_quote(cli) + " " + sh_quote(asm_c) + " -o " + sh_quote(asm_exe) + " 2>&1");
+    check(ac.exit_code == 0, "t16a: compile arm64 inline asm ok: " + ac.output);
+    if (ac.exit_code == 0) {
+        CmdResult ar = run_cmd(sh_quote(asm_exe) + " 2>&1");
+        check(ar.exit_code == 0, "t16a: native run exit 0: " + ar.output);
+        check(ar.output.find("T16A ASM PASS") != std::string::npos, "t16a: stdout T16A ASM PASS");
+    }
+
+    // 16a2: invalid numeric operand index in inline asm must fail cleanly
+    {
+        std::string bad_c = dir + "/asm_bad_idx.c";
+        std::string bad_o = dir + "/asm_bad_idx";
+        check(write_text(bad_c,
+            "int main(void) {\n"
+            "    int x = 1;\n"
+            "    asm volatile(\"mov %w0, %9\" : \"=r\"(x));\n"
+            "    return x;\n"
+            "}\n"), "t16a2: write invalid operand index source");
+        CmdResult bc = run_cmd(sh_quote(cli) + " " + sh_quote(bad_c) +
+                               " -o " + sh_quote(bad_o) + " 2>&1");
+        check(bc.exit_code != 0, "t16a2: invalid %9 operand must fail with nonzero exit: " + bc.output);
+        check(bc.output.find("inline asm") != std::string::npos && bc.output.find("out of range") != std::string::npos,
+              "t16a2: clean out-of-range diagnostic (got: " + bc.output + ")");
+    }
+
+    // 16a3: two separately -c compiled Mach-O TUs with static helper() via "i"(helper)
+    {
+        std::string mt1 = dir + "/mtu1.c";
+        std::string mt2 = dir + "/mtu2.c";
+        std::string mo1 = dir + "/mtu1.o";
+        std::string mo2 = dir + "/mtu2.o";
+        std::string mex = dir + "/mtu_exe";
+        check(write_text(mt1,
+            "#include <stdio.h>\n"
+            "static int helper(int x) { return x * 3 + 1; }\n"
+            "int call1(int x) {\n"
+            "    int r = 0;\n"
+            "    asm volatile(\"mov w0, %w[in]\\n\\tbl %c[fn]\\n\\tmov %w[out], w0\"\n"
+            "                 : [out] \"=r\"(r) : [in] \"r\"(x), [fn] \"i\"(helper)\n"
+            "                 : \"x0\",\"x1\",\"x2\",\"x3\",\"x4\",\"x5\",\"x6\",\"x7\",\n"
+            "                   \"x8\",\"x9\",\"x10\",\"x11\",\"x12\",\"x13\",\"x14\",\"x15\",\"memory\");\n"
+            "    return r;\n"
+            "}\n"
+            "int call2(int x);\n"
+            "int main(void) {\n"
+            "    int a = call1(7), b = call2(5);\n"
+            "    if (a == 22 && b == 27) { printf(\"MULTITU_OK\\n\"); return 0; }\n"
+            "    printf(\"MULTITU_FAIL a=%d b=%d\\n\", a, b);\n"
+            "    return 1;\n"
+            "}\n"), "t16a3: write Mach-O multi-TU tu1");
+        check(write_text(mt2,
+            "static int helper(int x) { return x * 5 + 2; }\n"
+            "int call2(int x) {\n"
+            "    int r = 0;\n"
+            "    asm volatile(\"mov w0, %w[in]\\n\\tbl %c[fn]\\n\\tmov %w[out], w0\"\n"
+            "                 : [out] \"=r\"(r) : [in] \"r\"(x), [fn] \"i\"(helper)\n"
+            "                 : \"x0\",\"x1\",\"x2\",\"x3\",\"x4\",\"x5\",\"x6\",\"x7\",\n"
+            "                   \"x8\",\"x9\",\"x10\",\"x11\",\"x12\",\"x13\",\"x14\",\"x15\",\"memory\");\n"
+            "    return r;\n"
+            "}\n"), "t16a3: write Mach-O multi-TU tu2");
+        CmdResult c1 = run_cmd(sh_quote(cli) + " -c " + sh_quote(mt1) + " -o " + sh_quote(mo1) + " 2>&1");
+        check(c1.exit_code == 0, "t16a3: compile tu1 -c: " + c1.output);
+        CmdResult c2 = run_cmd(sh_quote(cli) + " -c " + sh_quote(mt2) + " -o " + sh_quote(mo2) + " 2>&1");
+        check(c2.exit_code == 0, "t16a3: compile tu2 -c: " + c2.output);
+        if (c1.exit_code == 0 && c2.exit_code == 0) {
+            CmdResult lk = run_cmd("/usr/bin/clang -arch arm64 " + sh_quote(mo1) + " " +
+                                   sh_quote(mo2) + " -o " + sh_quote(mex) + " 2>&1");
+            check(lk.exit_code == 0, "t16a3: link two Mach-O TUs sharing static helper(): " + lk.output);
+            if (lk.exit_code == 0) {
+                CmdResult rr = run_cmd(sh_quote(mex) + " 2>&1");
+                check(rr.exit_code == 0, "t16a3: multi-TU native run exit 0: " + rr.output);
+                check(rr.output.find("MULTITU_OK") != std::string::npos,
+                      "t16a3: multi-TU stdout MULTITU_OK: " + rr.output);
+            }
+        }
+    }
+
+    // 16b: GPU ELF64 AArch64 object emission + live QEMU EL1 kernel boot (when tools present)
+    std::string k_c = dir + "/k_elf64.c";
+    std::string k_o = dir + "/k_elf64.o";
+    const char* k_src = R"C(
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+#define UART0 ((volatile uint32_t *)0x09000000UL)
+static void kputs(const char *s) { while (*s) *UART0 = (uint32_t)(uint8_t)*s++; }
+#define read_sysreg(r) ({ uint64_t __v; asm volatile("mrs %0, " #r : "=r"(__v)); __v; })
+
+static uint64_t g_val = 0x123456789ABCDEF0ULL;
+static uint64_t *g_ptr = &g_val;
+
+static uint64_t sum12(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                      uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
+                      uint8_t s0, uint16_t s1, uint32_t s2, uint64_t s3) {
+    return a0+a1+a2+a3+a4+a5+a6+a7+s0+s1+s2+s3;
+}
+
+static uint32_t kcas32(uint32_t *p, uint32_t e, uint32_t d) {
+    uint32_t o, s;
+    asm volatile("1:\n\tldaxr %w0, %2\n\tcmp %w0, %w3\n\tb.ne 2f\n\tstlxr %w1, %w4, %2\n\tcbnz %w1, 1b\n\t2:"
+                 : "=&r"(o), "=&r"(s), "+Q"(*p) : "r"(e), "r"(d) : "cc", "memory");
+    return o;
+}
+
+void kernel_main(void) {
+    int fails = 0;
+    uint64_t el = (read_sysreg(CurrentEL) >> 2) & 3ULL;
+    if (el != 1ULL) fails++;
+    if (*g_ptr != 0x123456789ABCDEF0ULL) fails++;
+    if (sum12(1,2,3,4,5,6,7,8, 10,200,3000,40000) != 43246ULL) fails++;
+    uint32_t w = 5;
+    if (kcas32(&w, 5, 77) != 5 || w != 77) fails++;
+    if (fails == 0) kputs("QEMU_EL1_BOOT_OK\n");
+    else kputs("QEMU_EL1_BOOT_FAIL\n");
+    uint64_t psci_off = 0x84000008ULL;
+    asm volatile("mov x0, %0\n\thvc #0" : : "r"(psci_off) : "x0", "memory");
+}
+)C";
+    check(write_text(k_c, k_src), "t16b: write ELF64 EL1 kernel source");
+    CmdResult kc = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -nostdinc -c " +
+                           sh_quote(k_c) + " -o " + sh_quote(k_o) + " 2>&1");
+    check(kc.exit_code == 0, "t16b: compile ELF64 object ok: " + kc.output);
+    if (kc.exit_code == 0) {
+        CmdResult fi = run_cmd("file " + sh_quote(k_o) + " 2>&1");
+        check(fi.output.find("ELF 64-bit LSB relocatable, ARM aarch64") != std::string::npos,
+              "t16b: ELF64 AArch64 magic verified: " + fi.output);
+
+        bool have_qemu = (access("/opt/homebrew/bin/qemu-system-aarch64", X_OK) == 0 &&
+                          access("/opt/homebrew/bin/aarch64-elf-ld", X_OK) == 0 &&
+                          access("/opt/homebrew/bin/aarch64-elf-as", X_OK) == 0);
+        if (have_qemu) {
+            std::string boot_s = dir + "/boot.S";
+            std::string boot_o = dir + "/boot.o";
+            std::string ld_s = dir + "/link.ld";
+            std::string elf = dir + "/kernel.elf";
+            check(write_text(boot_s,
+                ".section .text.boot, \"ax\"\n.globl _start\n_start:\n"
+                "  adrp x0, _stack_top\n  add x0, x0, :lo12:_stack_top\n  mov sp, x0\n"
+                "  bl kernel_main\n1: wfi\n  b 1b\n"), "t16b: write boot.S");
+            check(write_text(ld_s,
+                "ENTRY(_start)\nSECTIONS {\n  . = 0x40080000;\n"
+                "  .text : { *(.text.boot) *(.text*) }\n"
+                "  .rodata : ALIGN(16) { *(.rodata*) }\n"
+                "  .data : ALIGN(16) { *(.data*) }\n"
+                "  .bss : ALIGN(16) { *(.bss*) *(COMMON) }\n"
+                "  . = ALIGN(16); . += 65536; _stack_top = .;\n}\n"), "t16b: write linker.ld");
+            CmdResult asr = run_cmd("/opt/homebrew/bin/aarch64-elf-as " + sh_quote(boot_s) + " -o " + sh_quote(boot_o) + " 2>&1");
+            check(asr.exit_code == 0, "t16b: assemble boot.S: " + asr.output);
+            CmdResult ldr = run_cmd("/opt/homebrew/bin/aarch64-elf-ld -T " + sh_quote(ld_s) + " " +
+                                    sh_quote(boot_o) + " " + sh_quote(k_o) + " -o " + sh_quote(elf) + " 2>&1");
+            check(ldr.exit_code == 0, "t16b: link kernel.elf: " + ldr.output);
+            if (ldr.exit_code == 0) {
+                CmdResult qr = run_cmd("/opt/homebrew/bin/qemu-system-aarch64 -M virt -cpu cortex-a72 -m 128M -nographic -kernel " +
+                                       sh_quote(elf) + " 2>&1");
+                check(qr.exit_code == 0, "t16b: QEMU exit 0: " + qr.output);
+                check(qr.output.find("QEMU_EL1_BOOT_OK") != std::string::npos,
+                      "t16b: QEMU EL1 stdout QEMU_EL1_BOOT_OK: " + qr.output);
+            }
+        }
+    }
+
+    // 16c: ELF64 default unsigned char, alias chains, weak/PIC GOT relocations
+    {
+        const bool have_elf_ld = (access("/opt/homebrew/bin/aarch64-elf-ld", X_OK) == 0);
+        const bool have_elf_readelf = (access("/opt/homebrew/bin/aarch64-elf-readelf", X_OK) == 0);
+        const bool have_elf_as = (access("/opt/homebrew/bin/aarch64-elf-as", X_OK) == 0);
+        const bool have_qemu_sys = (access("/opt/homebrew/bin/qemu-system-aarch64", X_OK) == 0);
+
+        // 16c1: default unsigned char + alias chain a -> b -> f, verified with readelf and QEMU
+        std::string abi_c = dir + "/elf64_abi.c";
+        std::string abi_o = dir + "/elf64_abi.o";
+        check(write_text(abi_c, R"C(
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+#define UART0 ((volatile uint32_t *)0x09000000UL)
+int f(int x) { return x + 7; }
+extern int a(int) __attribute__((alias("b")));
+extern int b(int) __attribute__((alias("f")));
+static void kputs(const char *s) { while (*s) *UART0 = (uint32_t)(unsigned char)*s++; }
+int char_is_unsigned(void) { char c = (char)-1; return c > 0; }
+void kernel_main(void) {
+    int fails = 0;
+    if (char_is_unsigned() != 1) fails++;
+    if (a(5) != 12) fails++;
+    if (b(5) != 12) fails++;
+    if (f(5) != 12) fails++;
+    if (fails == 0) kputs("ELF64_ABI_OK\n"); else kputs("ELF64_ABI_FAIL\n");
+    uint64_t psci_off = 0x84000008ULL;
+    asm volatile("mov x0, %0\n\thvc #0" : : "r"(psci_off) : "x0", "memory");
+}
+)C"), "t16c1: write ELF64 ABI/alias source");
+        CmdResult ac = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -nostdinc -c " +
+                               sh_quote(abi_c) + " -o " + sh_quote(abi_o) + " 2>&1");
+        check(ac.exit_code == 0, "t16c1: compile ELF64 default-unsigned-char+alias object: " + ac.output);
+        if (ac.exit_code == 0 && have_elf_readelf) {
+            CmdResult re = run_cmd("/opt/homebrew/bin/aarch64-elf-readelf -sW " + sh_quote(abi_o) + " 2>&1");
+            check(re.exit_code == 0, "t16c1: readelf -s on alias object: " + re.output);
+            bool fa = false, fb = false, ff = false;
+            std::string va = readelf_func_sym_value(re.output, "a", &fa);
+            std::string vb = readelf_func_sym_value(re.output, "b", &fb);
+            std::string vf = readelf_func_sym_value(re.output, "f", &ff);
+            check(fa && fb && ff, "t16c1: alias chain a -> b -> f all defined FUNC in readelf");
+            check(fa && fb && ff && va == vb && vb == vf,
+                  "t16c1: alias chain a/b share f address (a=" + va + " b=" + vb + " f=" + vf + ")");
+        }
+        if (ac.exit_code == 0 && have_elf_ld && have_elf_as && have_qemu_sys) {
+            bool lok = false;
+            CmdResult qr = elf64_build_and_run_qemu(dir, "abi", { abi_o }, &lok);
+            check(lok, "t16c1: link QEMU ELF64 ABI kernel: " + qr.output);
+            if (lok) {
+                check(qr.exit_code == 0, "t16c1: QEMU exit 0: " + qr.output);
+                check(qr.output.find("ELF64_ABI_OK") != std::string::npos,
+                      "t16c1: ELF64 default unsigned char + alias chain runtime ELF64_ABI_OK: " + qr.output);
+            }
+        }
+
+        // 16c2: ELF64 -fPIC object uses GOT and links as shared object
+        std::string pic_c = dir + "/elf64_pic.c";
+        std::string pic_o = dir + "/elf64_pic.o";
+        check(write_text(pic_c, R"C(
+extern int ext_var;
+extern int ext_arr[4];
+int *pic_addr_ext(void) { return &ext_var; }
+int pic_read_ext(void) { return ext_var + ext_arr[2]; }
+)C"), "t16c2: write ELF64 PIC source");
+        CmdResult pc = run_cmd(sh_quote(cli) + " --target=aarch64-elf -fPIC -ffreestanding -nostdinc -c " +
+                               sh_quote(pic_c) + " -o " + sh_quote(pic_o) + " 2>&1");
+        check(pc.exit_code == 0, "t16c2: compile ELF64 -fPIC object: " + pc.output);
+        if (pc.exit_code == 0 && have_elf_readelf) {
+            CmdResult rr = run_cmd("/opt/homebrew/bin/aarch64-elf-readelf -rW " + sh_quote(pic_o) + " 2>&1");
+            check(rr.exit_code == 0 && rr.output.find("R_AARCH64_ADR_GOT") != std::string::npos,
+                  "t16c2: ELF64 -fPIC emits GOT page relocations: " + rr.output);
+        }
+        if (pc.exit_code == 0 && have_elf_ld) {
+            std::string so = dir + "/libpic.so";
+            CmdResult sl = run_cmd("/opt/homebrew/bin/aarch64-elf-ld -shared " + sh_quote(pic_o) +
+                                   " -o " + sh_quote(so) + " 2>&1");
+            check(sl.exit_code == 0, "t16c2: ELF64 -fPIC shared-object link: " + sl.output);
+            if (sl.exit_code == 0 && have_elf_readelf) {
+                CmdResult hh = run_cmd("/opt/homebrew/bin/aarch64-elf-readelf -h " + sh_quote(so) + " 2>&1");
+                check(hh.exit_code == 0 && hh.output.find("DYN (Shared object file)") != std::string::npos,
+                      "t16c2: shared object has ELF type DYN: " + hh.output);
+            }
+        }
+
+        // 16c3: non-PIC ELF64 uses ADDR_SYM for normal undefined refs and GOT for weak undefined refs
+        std::string np_c = dir + "/elf64_nonpic.c";
+        std::string np_o = dir + "/elf64_nonpic.o";
+        check(write_text(np_c, R"C(
+extern int normal_ext;
+extern int weak_ext __attribute__((weak));
+int *addr_normal(void) { return &normal_ext; }
+int *addr_weak(void) { return &weak_ext; }
+)C"), "t16c3: write ELF64 non-PIC weak source");
+        CmdResult nc = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -nostdinc -c " +
+                               sh_quote(np_c) + " -o " + sh_quote(np_o) + " 2>&1");
+        check(nc.exit_code == 0, "t16c3: compile ELF64 non-PIC weak object: " + nc.output);
+        if (nc.exit_code == 0 && have_elf_readelf) {
+            CmdResult rr = run_cmd("/opt/homebrew/bin/aarch64-elf-readelf -rW " + sh_quote(np_o) + " 2>&1");
+            check(rr.exit_code == 0, "t16c3: readelf -r non-PIC object: " + rr.output);
+            auto has_reloc = [&](const std::string& sym, const std::string& type) -> bool {
+                size_t pos = 0;
+                while (pos < rr.output.size()) {
+                    size_t eol = rr.output.find('\n', pos);
+                    std::string line = rr.output.substr(pos, (eol == std::string::npos ? rr.output.size() : eol) - pos);
+                    pos = (eol == std::string::npos) ? rr.output.size() : eol + 1;
+                    if (line.find(sym) != std::string::npos && line.find(type) != std::string::npos) return true;
+                }
+                return false;
+            };
+            check(has_reloc("normal_ext", "R_AARCH64_ADR_PRE") && !has_reloc("normal_ext", "GOT"),
+                  "t16c3: non-PIC ELF64 normal extern uses ADDR_SYM (ADR_PREL_PG_HI21): " + rr.output);
+            check(has_reloc("weak_ext", "R_AARCH64_ADR_GOT"),
+                  "t16c3: non-PIC ELF64 weak undefined extern uses GOT: " + rr.output);
+        }
+    }
+
+    // 16d: ELF64 multi-TU with static helper() via "i"(helper), linked & executed
+    {
+        const bool have_elf_ld = (access("/opt/homebrew/bin/aarch64-elf-ld", X_OK) == 0);
+        const bool have_elf_readelf = (access("/opt/homebrew/bin/aarch64-elf-readelf", X_OK) == 0);
+        const bool have_elf_as = (access("/opt/homebrew/bin/aarch64-elf-as", X_OK) == 0);
+        const bool have_qemu_sys = (access("/opt/homebrew/bin/qemu-system-aarch64", X_OK) == 0);
+        std::string e1_c = dir + "/elf64_mtu1.c";
+        std::string e2_c = dir + "/elf64_mtu2.c";
+        std::string e1_o = dir + "/elf64_mtu1.o";
+        std::string e2_o = dir + "/elf64_mtu2.o";
+        check(write_text(e1_c, R"C(
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+#define UART0 ((volatile uint32_t *)0x09000000UL)
+static int helper(int x) { return x * 3 + 1; }
+int test_call1(int x) {
+    int r = 0;
+    asm volatile("mov w0, %w[in]\n\tbl %c[fn]\n\tmov %w[out], w0"
+                 : [out] "=r"(r) : [in] "r"(x), [fn] "i"(helper)
+                 : "x0","x1","x2","x3","x4","x5","x6","x7",
+                   "x8","x9","x10","x11","x12","x13","x14","x15","memory");
+    return r;
+}
+int test_call2(int x);
+static void kputs(const char *s) { while (*s) *UART0 = (uint32_t)(unsigned char)*s++; }
+void kernel_main(void) {
+    int fails = 0;
+    if (test_call1(7) != 22) fails++;
+    if (test_call2(5) != 27) fails++;
+    if (fails == 0) kputs("ELF64_MULTITU_ASM_OK\n"); else kputs("ELF64_MULTITU_ASM_FAIL\n");
+    uint64_t psci_off = 0x84000008ULL;
+    asm volatile("mov x0, %0\n\thvc #0" : : "r"(psci_off) : "x0", "memory");
+}
+)C"), "t16d: write ELF64 multi-TU tu1");
+        check(write_text(e2_c, R"C(
+static int helper(int x) { return x * 5 + 2; }
+int test_call2(int x) {
+    int r = 0;
+    asm volatile("mov w0, %w[in]\n\tbl %c[fn]\n\tmov %w[out], w0"
+                 : [out] "=r"(r) : [in] "r"(x), [fn] "i"(helper)
+                 : "x0","x1","x2","x3","x4","x5","x6","x7",
+                   "x8","x9","x10","x11","x12","x13","x14","x15","memory");
+    return r;
+}
+)C"), "t16d: write ELF64 multi-TU tu2");
+        CmdResult c1 = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -nostdinc -c " +
+                               sh_quote(e1_c) + " -o " + sh_quote(e1_o) + " 2>&1");
+        check(c1.exit_code == 0, "t16d: compile ELF64 multi-TU tu1: " + c1.output);
+        CmdResult c2 = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -nostdinc -c " +
+                               sh_quote(e2_c) + " -o " + sh_quote(e2_o) + " 2>&1");
+        check(c2.exit_code == 0, "t16d: compile ELF64 multi-TU tu2: " + c2.output);
+        if (c1.exit_code == 0 && c2.exit_code == 0) {
+            if (have_elf_readelf) {
+                CmdResult r1 = run_cmd("/opt/homebrew/bin/aarch64-elf-readelf -sW " + sh_quote(e1_o) + " 2>&1");
+                CmdResult r2 = run_cmd("/opt/homebrew/bin/aarch64-elf-readelf -sW " + sh_quote(e2_o) + " 2>&1");
+                check(readelf_sym_line_has(r1.output, "helper", " LOCAL ") &&
+                      readelf_sym_line_has(r2.output, "helper", " LOCAL "),
+                      "t16d: promoted static helper symbols localized back to LOCAL in ELF64 objects");
+                auto has_local_lasm = [](const std::string& out) -> bool {
+                    size_t pos = 0;
+                    while (pos < out.size()) {
+                        size_t eol = out.find('\n', pos);
+                        std::string line = out.substr(pos, (eol == std::string::npos ? out.size() : eol) - pos);
+                        pos = (eol == std::string::npos) ? out.size() : eol + 1;
+                        if (line.find("Lasm_") != std::string::npos &&
+                            line.find(" LOCAL ") != std::string::npos) return true;
+                    }
+                    return false;
+                };
+                check(has_local_lasm(r1.output) && has_local_lasm(r2.output),
+                      "t16d: inline-asm helper Lasm_* symbols localized to LOCAL in ELF64 objects");
+            }
+            if (have_elf_ld) {
+                std::string exe = dir + "/elf64_mtu.elf";
+                CmdResult lk = run_cmd("/opt/homebrew/bin/aarch64-elf-ld " + sh_quote(e1_o) + " " +
+                                       sh_quote(e2_o) + " -o " + sh_quote(exe) + " 2>&1");
+                check(lk.exit_code == 0, "t16d: ELF64 aarch64-elf-ld links two TUs with same static helper: " + lk.output);
+                if (have_elf_as && have_qemu_sys) {
+                    bool lok = false;
+                    CmdResult qr = elf64_build_and_run_qemu(dir, "mtu", { e1_o, e2_o }, &lok);
+                    check(lok, "t16d: link QEMU ELF64 multi-TU kernel: " + qr.output);
+                    if (lok) {
+                        check(qr.exit_code == 0, "t16d: QEMU exit 0: " + qr.output);
+                        check(qr.output.find("ELF64_MULTITU_ASM_OK") != std::string::npos,
+                              "t16d: ELF64 multi-TU QEMU output ELF64_MULTITU_ASM_OK: " + qr.output);
+                    }
+                }
+            }
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 16: PASS (ARM64 inline asm torture + GPU ELF64 AArch64 + QEMU EL1 kernel boot)\n");
+    }
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -1529,6 +2164,7 @@ int main(int argc, char** argv) {
     run_test13_realworld_regressions();
     run_test14_sqlite3_regressions();
     run_test15_kernel_features();
+    run_test16_elf64_and_inline_asm();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

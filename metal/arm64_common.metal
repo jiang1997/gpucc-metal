@@ -303,4 +303,38 @@ struct MachoTuLayout {
 };
 static_assert(sizeof(MachoTuLayout) == 120, "MachoTuLayout layout mismatch");
 
+struct Elf64TuLayout {
+    uint text_size;
+    uint text_off;
+    uint const_size;
+    uint const_off;
+    uint data_size;
+    uint data_off;
+    uint bss_size;
+    uint symtab_off;
+    uint strtab_off;
+    uint strtab_size;
+    uint shstrtab_off;
+    uint rela_text_off;
+    uint rela_text_count;
+    uint rela_data_off;
+    uint rela_data_count;
+    uint shdr_off;
+    uint file_size;
+    uint nsyms;
+    uint nlocal;
+    uint nsects;
+    uint sh_text;
+    uint sh_const;
+    uint sh_data;
+    uint sh_bss;
+    uint sh_symtab;
+    uint sh_strtab;
+    uint sh_shstrtab;
+    uint sh_rela_text;
+    uint sh_rela_data;
+    uint _pad;
+};
+static_assert(sizeof(Elf64TuLayout) == 120, "Elf64TuLayout layout mismatch");
+
 #endif // ARM64_COMMON_METAL

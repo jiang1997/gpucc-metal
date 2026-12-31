@@ -352,3 +352,38 @@ static constexpr uint32_t MACHO_TEXT_FLAGS = 0x80000400u;
 static constexpr uint8_t  MACHO_N_UNDF = 0x0u;
 static constexpr uint8_t  MACHO_N_SECT = 0xEu;
 static constexpr uint8_t  MACHO_N_EXT  = 0x1u;
+
+// Per-TU ELF64 layout produced by k_elf64_layout_tus (device-written, 120 bytes).
+struct Elf64TuLayout {
+    uint32_t text_size;
+    uint32_t text_off;
+    uint32_t const_size;
+    uint32_t const_off;
+    uint32_t data_size;
+    uint32_t data_off;
+    uint32_t bss_size;
+    uint32_t symtab_off;
+    uint32_t strtab_off;
+    uint32_t strtab_size;
+    uint32_t shstrtab_off;
+    uint32_t rela_text_off;
+    uint32_t rela_text_count;
+    uint32_t rela_data_off;
+    uint32_t rela_data_count;
+    uint32_t shdr_off;
+    uint32_t file_size;
+    uint32_t nsyms;          // excluding STN_UNDEF
+    uint32_t nlocal;         // number of local symbols (excluding STN_UNDEF)
+    uint32_t nsects;         // total section headers including SHT_NULL
+    uint32_t sh_text;
+    uint32_t sh_const;
+    uint32_t sh_data;
+    uint32_t sh_bss;
+    uint32_t sh_symtab;
+    uint32_t sh_strtab;
+    uint32_t sh_shstrtab;
+    uint32_t sh_rela_text;
+    uint32_t sh_rela_data;
+    uint32_t _pad;
+};
+static_assert(sizeof(Elf64TuLayout) == 120, "Elf64TuLayout layout");

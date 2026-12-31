@@ -68,6 +68,11 @@ int main(int argc, char** argv) {
     bool compile_only = false;
     bool emit_profile = false;
     bool unsigned_char = false;
+    bool char_signed_explicit = false;
+    bool emit_elf64 = false;
+    bool pic = false;
+    bool nostdinc = false;
+    std::string outdir;
     std::vector<std::string> user_inc;
     std::vector<std::string> defines;
     std::vector<std::string> force_includes;
@@ -77,8 +82,22 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "-c") { compile_only = true; continue; }
         if (a == "--profile") { emit_profile = true; continue; }
-        if (a == "-funsigned-char") { unsigned_char = true; continue; }
-        if (a == "-fsigned-char") { unsigned_char = false; continue; }
+        if (a == "-funsigned-char") { unsigned_char = true; char_signed_explicit = true; continue; }
+        if (a == "-fsigned-char") { unsigned_char = false; char_signed_explicit = true; continue; }
+        if (a == "-fPIC" || a == "-fpic") { pic = true; continue; }
+        if (a == "-fno-pic" || a == "-fno-pie") { pic = false; continue; }
+        if (a == "-melf64" || a == "--target=aarch64-elf" || a == "--target=aarch64-linux-gnu" ||
+            a == "--target=aarch64-none-elf") { emit_elf64 = true; continue; }
+        if (a == "-nostdinc") { nostdinc = true; continue; }
+        if (a == "--outdir") {
+            if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: --outdir requires an argument\n"); return 1; }
+            outdir = argv[++i]; continue;
+        }
+        if (a == "-T") {
+            if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: -T requires an argument\n"); return 1; }
+            link_args.push_back("-T");
+            link_args.push_back(argv[++i]); continue;
+        }
         if (a == "-include") {
             if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: -include requires an argument\n"); return 1; }
             force_includes.push_back(argv[++i]); continue;
@@ -86,8 +105,11 @@ int main(int argc, char** argv) {
         if (a == "-mno-sse" || a == "-mno-mmx" || a == "-mno-red-zone" ||
             a == "-fno-strict-aliasing" || a == "-fwrapv" || a == "-fno-common" ||
             a == "-fno-pie" || a == "-fPIC" || a == "-fpic" || a == "-pipe" ||
+            a == "-ffreestanding" || a == "-mgeneral-regs-only" || a == "-mstrict-align" ||
             a == "-g" || a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" ||
-            a.rfind("-std=", 0) == 0 || a.rfind("-fno-", 0) == 0) {
+            a.rfind("-std=", 0) == 0 || a.rfind("-fno-", 0) == 0 ||
+            a.rfind("-mcmodel=", 0) == 0 || a.rfind("-march=", 0) == 0 ||
+            a.rfind("-mcpu=", 0) == 0 || a.rfind("-mabi=", 0) == 0) {
             continue;
         }
         if (a == "-o") {
@@ -125,10 +147,16 @@ int main(int argc, char** argv) {
     opts.output_path = out_path;
     opts.compile_only = compile_only;
     opts.emit_profile = emit_profile;
-    opts.unsigned_char = unsigned_char;
+    // AArch64 SysV/Linux ABI: plain char is unsigned by default on ELF64 targets.
+    opts.unsigned_char = (emit_elf64 && !char_signed_explicit) ? true : unsigned_char;
+    opts.emit_elf64 = emit_elf64;
+    opts.pic = pic;
+    opts.nostdinc = nostdinc;
     opts.include_dirs = user_inc;
-    opts.include_dirs.push_back(std::string(METAL_SRC_DIR) + "/include_darwin");
-    opts.include_dirs.push_back(std::string(GPUCC_REPO_DIR) + "/include");
+    if (!nostdinc) {
+        if (!emit_elf64) opts.include_dirs.push_back(std::string(METAL_SRC_DIR) + "/include_darwin");
+        opts.include_dirs.push_back(std::string(GPUCC_REPO_DIR) + "/include");
+    }
 
     MetalMachoOutput macho;
     GpuccProfile prof;
@@ -142,7 +170,8 @@ int main(int argc, char** argv) {
     if (compile_only) {
         for (uint32_t t = 0; t < macho.num_tus; t++) {
             std::string outp;
-            if (!out_path.empty() && macho.num_tus == 1u) outp = out_path;
+            if (!outdir.empty()) outp = outdir + "/" + base_object_name(inputs[t]);
+            else if (!out_path.empty() && macho.num_tus == 1u) outp = out_path;
             else if (!out_path.empty()) outp = out_path + "." + std::to_string(t) + ".o";
             else outp = base_object_name(inputs[t]);
             if (!write_macho_file(macho, t, outp)) {
@@ -178,7 +207,9 @@ int main(int argc, char** argv) {
             temps.push_back(p);
         }
         std::string out = out_path.empty() ? "a.out" : out_path;
-        std::string cmd = "/usr/bin/clang -arch arm64";
+        std::string ld_elf = (access("/opt/homebrew/bin/aarch64-elf-ld", X_OK) == 0)
+            ? "/opt/homebrew/bin/aarch64-elf-ld" : "aarch64-elf-ld";
+        std::string cmd = emit_elf64 ? ld_elf : "/usr/bin/clang -arch arm64";
         for (const auto& la : link_args) cmd += " " + sh_quote(la);
         for (const auto& t : temps) cmd += " " + sh_quote(t);
         cmd += " -o " + sh_quote(out);

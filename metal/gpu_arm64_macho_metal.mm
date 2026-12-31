@@ -13,6 +13,9 @@ struct GpuArm64CacheMetal {
     id<MTLComputePipelineState> p_lower_emit = nil;
     id<MTLComputePipelineState> p_macho_layout = nil;
     id<MTLComputePipelineState> p_macho_emit = nil;
+    id<MTLComputePipelineState> p_elf64_layout = nil;
+    id<MTLComputePipelineState> p_elf64_emit = nil;
+    bool elf64_initialized = false;
 
     MetalBuffer ops;
     MetalBuffer syms;
@@ -44,6 +47,16 @@ struct GpuArm64CacheMetal {
         p_macho_emit   = metal_make_pipeline(dev, libMach, "k_macho_emit_tus");
         [libMach release];
         initialized = true;
+    }
+
+    void ensure_elf64() {
+        if (elf64_initialized) return;
+        id<MTLDevice> dev = metal_device();
+        id<MTLLibrary> libElf = metal_load_library(dev, "gpu_elf64.metal");
+        p_elf64_layout = metal_make_pipeline(dev, libElf, "k_elf64_layout_tus");
+        p_elf64_emit   = metal_make_pipeline(dev, libElf, "k_elf64_emit_tus");
+        [libElf release];
+        elf64_initialized = true;
     }
 };
 
@@ -508,7 +521,8 @@ static bool a64_run_impl(
     double* out_lower_gpu_ms,
     double* out_macho_gpu_ms,
     double* out_wall_ms,
-    std::string* out_error)
+    std::string* out_error,
+    bool emit_elf64)
 {
     std::string verr;
     uint64_t v_num_ops = (external_ops_buf != nil)
@@ -565,6 +579,7 @@ static bool a64_run_impl(
         out.num_tus = num_tus;
         out.num_funcs = num_funcs;
         out.num_syms = num_syms;
+        out.override_objs.clear();
 
         // ---------------- Label base prefix (host, tiny) ----------------
         std::vector<uint32_t> label_base((size_t)num_funcs + 1u, 0u);
@@ -652,7 +667,8 @@ static bool a64_run_impl(
             }
         }
 
-        // ---------------- Mach-O Layout Pass + size scan ----------------
+        // ---------------- Object Layout Pass (Mach-O or ELF64) + size scan ----------------
+        if (emit_elf64) C.ensure_elf64();
         out.tu_layouts.ensure(dev, (size_t)(num_tus ? num_tus : 1u) * sizeof(MachoTuLayout));
         out.obj_sizes.ensure(dev, (size_t)(num_tus + 1u) * sizeof(uint32_t));
         out.obj_offsets.ensure(dev, (size_t)(num_tus + 1u) * sizeof(uint32_t));
@@ -665,7 +681,7 @@ static bool a64_run_impl(
             id<MTLCommandBuffer> cb3 = [metal_queue() commandBuffer];
             if (num_tus > 0u) {
                 id<MTLComputeCommandEncoder> enc = [cb3 computeCommandEncoder];
-                [enc setComputePipelineState:C.p_macho_layout];
+                [enc setComputePipelineState:(emit_elf64 ? C.p_elf64_layout : C.p_macho_layout)];
                 [enc setBuffer:C.tus.buf offset:0 atIndex:0];
                 [enc setBuffer:C.syms.buf offset:0 atIndex:1];
                 [enc setBuffer:out.word_offsets.buf offset:0 atIndex:2];
@@ -676,6 +692,9 @@ static bool a64_run_impl(
                 [enc setBuffer:out.obj_sizes.buf offset:0 atIndex:7];
                 [enc setBytes:&num_tus length:sizeof(uint32_t) atIndex:8];
                 [enc setBuffer:C.err_flags.buf offset:0 atIndex:9];
+                if (emit_elf64) {
+                    [enc setBuffer:out.code_relocs.buf offset:0 atIndex:10];
+                }
                 [enc dispatchThreadgroups:MTLSizeMake(a64_ceil_div_u32(num_tus, 64u), 1, 1)
                       threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 [enc endEncoding];
@@ -683,7 +702,9 @@ static bool a64_run_impl(
             mp.enc_exclusive_sum_u32(cb3, out.obj_sizes.buf, out.obj_offsets.buf, num_tus + 1u);
             macho_gpu += metal_commit_wait(cb3);
             if (C.err_flags.ptr<uint32_t>()[0] != 0u) {
-                return fail("Mach-O layout GPU error (32-bit field overflow or TEXT symbol in empty __text)");
+                return fail(emit_elf64
+                    ? "ELF64 layout GPU error (32-bit field overflow or TEXT symbol in empty .text)"
+                    : "Mach-O layout GPU error (32-bit field overflow or TEXT symbol in empty __text)");
             }
         }
 
@@ -693,17 +714,17 @@ static bool a64_run_impl(
             uint64_t sum_obj = 0u;
             for (uint32_t t = 0u; t < num_tus; t++) sum_obj += (uint64_t)osz[t];
             if (sum_obj != (uint64_t)total_obj_bytes || sum_obj > 0xFFFFFFFFULL) {
-                return fail("Mach-O total object bytes overflow");
+                return fail("Object total bytes overflow");
             }
         }
         out.total_obj_bytes = total_obj_bytes;
         out.obj_buf.ensure(dev, (size_t)(total_obj_bytes ? total_obj_bytes : 1u));
 
-        // ---------------- Mach-O Emit Pass ----------------
+        // ---------------- Object Emit Pass (Mach-O or ELF64) ----------------
         if (num_tus > 0u) {
             id<MTLCommandBuffer> cb4 = [metal_queue() commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb4 computeCommandEncoder];
-            [enc setComputePipelineState:C.p_macho_emit];
+            [enc setComputePipelineState:(emit_elf64 ? C.p_elf64_emit : C.p_macho_emit)];
             [enc setBuffer:C.tus.buf offset:0 atIndex:0];
             [enc setBuffer:C.syms.buf offset:0 atIndex:1];
             [enc setBuffer:C.names.buf offset:0 atIndex:2];
@@ -743,10 +764,11 @@ bool run_gpu_arm64_macho_metal(
     double* out_lower_gpu_ms,
     double* out_macho_gpu_ms,
     double* out_wall_ms,
-    std::string* out_error)
+    std::string* out_error,
+    bool emit_elf64)
 {
     return a64_run_impl(in, nil, 0u, false, out,
-                        out_lower_gpu_ms, out_macho_gpu_ms, out_wall_ms, out_error);
+                        out_lower_gpu_ms, out_macho_gpu_ms, out_wall_ms, out_error, emit_elf64);
 }
 
 bool run_gpu_arm64_macho_metal_direct(
@@ -758,15 +780,16 @@ bool run_gpu_arm64_macho_metal_direct(
     double* out_lower_gpu_ms,
     double* out_macho_gpu_ms,
     double* out_wall_ms,
-    std::string* out_error)
+    std::string* out_error,
+    bool emit_elf64)
 {
     if (external_ops_buf == nil) {
         return a64_run_impl(in, nil, 0u, false, out,
-                            out_lower_gpu_ms, out_macho_gpu_ms, out_wall_ms, out_error);
+                            out_lower_gpu_ms, out_macho_gpu_ms, out_wall_ms, out_error, emit_elf64);
     }
     return a64_run_impl(in, external_ops_buf, external_ops_count,
                         skip_ops_host_validation, out,
-                        out_lower_gpu_ms, out_macho_gpu_ms, out_wall_ms, out_error);
+                        out_lower_gpu_ms, out_macho_gpu_ms, out_wall_ms, out_error, emit_elf64);
 }
 
 bool write_macho_file(const MetalMachoOutput& out, uint32_t tu_idx, const std::string& path) {

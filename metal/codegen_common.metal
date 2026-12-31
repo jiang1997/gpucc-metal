@@ -117,6 +117,41 @@ struct CgExtSym {
 };
 static_assert(sizeof(CgExtSym) == 8, "CgExtSym layout mismatch");
 
+constant uint CG_EXTSYM_ASM_TAG = 0xFFFFFFFFu;
+constant uint CG_MAX_ASM_OPS = 16u;
+
+struct CgAsmSite {
+    uint tok_start;
+    uint tok_end;
+    uint tpl_start;
+    uint tpl_end;
+    uint clob_start;
+    uint clob_end;
+    uint goto_start;
+    uint goto_end;
+    uint num_ops;
+    uint num_args;
+    uint num_gotos;
+    uint flags;
+};
+static_assert(sizeof(CgAsmSite) == 48, "CgAsmSite layout mismatch");
+
+struct CgAsmOp {
+    ulong  imm_val;
+    uint   name_off;
+    uint   name_len;
+    uint   sym_off;
+    ushort sym_len;
+    uchar  dir;
+    uchar  kind;
+    uchar  width;
+    uchar  tied_to;
+    uchar  earlyclobber;
+    uchar  arg_slot;
+    uint   _pad;
+};
+static_assert(sizeof(CgAsmOp) == 32, "CgAsmOp layout mismatch");
+
 constant uint CG_JOB_SCRATCH_BYTES = 131072u;
 
 struct CgRemapJobDesc {

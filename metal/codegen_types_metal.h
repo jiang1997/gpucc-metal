@@ -138,11 +138,48 @@ struct CgSReloc {
 static_assert(sizeof(CgSReloc) == 16, "CgSReloc layout mismatch");
 
 // Implicit extern function reference name (slice of source bytes).
+// When name_off == CG_EXTSYM_ASM_TAG, name_len is the byte offset of a CgAsmSite
+// record inside the job's sinit buffer.
 struct CgExtSym {
     uint32_t name_off;
     uint32_t name_len;
 };
 static_assert(sizeof(CgExtSym) == 8, "CgExtSym layout mismatch");
+
+static constexpr uint32_t CG_EXTSYM_ASM_TAG = 0xFFFFFFFFu;
+static constexpr uint32_t CG_MAX_ASM_OPS = 16u;
+
+struct CgAsmSite {
+    uint32_t tok_start;
+    uint32_t tok_end;
+    uint32_t tpl_start;
+    uint32_t tpl_end;
+    uint32_t clob_start;
+    uint32_t clob_end;
+    uint32_t goto_start;
+    uint32_t goto_end;
+    uint32_t num_ops;
+    uint32_t num_args;
+    uint32_t num_gotos;
+    uint32_t flags;       // bit 0: is_goto, bit 1: is_volatile
+};
+static_assert(sizeof(CgAsmSite) == 48, "CgAsmSite layout mismatch");
+
+struct CgAsmOp {
+    uint64_t imm_val;
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t sym_off;
+    uint16_t sym_len;
+    uint8_t  dir;          // 0=out (=), 1=inout (+), 2=in
+    uint8_t  kind;         // 0=reg, 1=mem, 2=imm, 3=tied, 4=sym_imm
+    uint8_t  width;        // 1, 2, 4, or 8 bytes
+    uint8_t  tied_to;      // output operand index for kind==3
+    uint8_t  earlyclobber; // 1 if '&'
+    uint8_t  arg_slot;     // slot in asm_args[] or 0xFF
+    uint32_t _pad;
+};
+static_assert(sizeof(CgAsmOp) == 32, "CgAsmOp layout mismatch");
 
 static constexpr uint32_t CG_JOB_SCRATCH_BYTES = 131072u;
 static constexpr uint32_t CG_MAX_WORKERS = 512u;

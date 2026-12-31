@@ -3,6 +3,7 @@
 #include "gpu_lexer_metal.h"
 #include "gpu_decl_pass_metal.h"
 #include "gpu_func_codegen_metal.h"
+#include "host_arm64_asm_metal.h"
 
 #include <chrono>
 #include <cstdio>
@@ -106,8 +107,10 @@ bool gpucc_compile_metal(
         abs_incs.push_back(a);
     };
     for (const auto& p : opts.include_dirs) add_inc(p);
-    add_inc(std::string(METAL_SRC_DIR) + "/include_darwin");
-    add_inc(std::string(GPUCC_REPO_DIR) + "/include");
+    if (!opts.nostdinc) {
+        if (!opts.emit_elf64) add_inc(std::string(METAL_SRC_DIR) + "/include_darwin");
+        add_inc(std::string(GPUCC_REPO_DIR) + "/include");
+    }
 
     MetalVfs& vfs = ws.vfs;
     std::vector<int32_t> roots;
@@ -115,7 +118,14 @@ bool gpucc_compile_metal(
         HostVfsBuilder vb;
         std::vector<std::string> abs_fi;
         for (const auto& f : opts.force_includes) abs_fi.push_back(gpucc_input_abs(f));
-        roots = vb.build_and_upload(abs_tus, abs_incs, std::string(), opts.defines, vfs, abs_fi, true);
+        std::vector<std::string> eff_defines = opts.defines;
+        if (opts.emit_elf64) {
+            eff_defines.push_back("__ELF__=1");
+            eff_defines.push_back("__aarch64__=1");
+            eff_defines.push_back("__LP64__=1");
+            eff_defines.push_back("_LP64=1");
+        }
+        roots = vb.build_and_upload(abs_tus, abs_incs, std::string(), eff_defines, vfs, abs_fi, true);
     } catch (...) {
         return fail("gpucc: VFS build failed");
     }
@@ -145,6 +155,7 @@ bool gpucc_compile_metal(
             td[i].tu_id = i;
             td[i].vfs_file_id = roots[i];
         }
+        const TuDesc* h_tus = (const TuDesc*)[d_tus contents];
 
         // ---------------- Stage 2: GPU Frontend ----------------
         MetalFrontendProfile fprof{};
@@ -154,7 +165,8 @@ bool gpucc_compile_metal(
         prof.num_tokens = ts.total_tokens;
 
         // ---------------- Stage 3: GPU Decl Pass (3B) ----------------
-        uint32_t opts_flags = opts.unsigned_char ? 1u : 0u;
+        uint32_t opts_flags = (opts.unsigned_char ? 1u : 0u) | (opts.emit_elf64 ? 2u : 0u) |
+                              (opts.pic ? 4u : 0u);
         std::string err;
         if (!run_gpu_decl_pass_metal(ts, d_tus, num_tus, decl,
                                      &prof.decl_gpu_ms, &prof.decl_wall_ms, &err, opts_flags)) {
@@ -221,11 +233,31 @@ bool gpucc_compile_metal(
         std::vector<uint32_t> static_data_off;
         std::vector<uint8_t> static_is_data;
         std::vector<uint8_t> static_init_tmp;
+        std::vector<std::vector<HostAsmSiteInfo>> tu_asm_sites(num_tus);
+        std::vector<std::vector<std::string>> tu_localize_syms(num_tus);
+        uint32_t next_asm_uid = 1u;
 
         for (uint32_t tu = 0; tu < num_tus && ok != true; tu++) {
+            // TU-unique 64-bit FNV-1a hash of input path + preprocessed source slice.
+            uint64_t tu_hash = 14695981039346656037ULL;
+            auto fnv_update = [&](const void* data, size_t n) {
+                const uint8_t* bp = (const uint8_t*)data;
+                for (size_t k = 0; k < n; k++) {
+                    tu_hash ^= (uint64_t)bp[k];
+                    tu_hash *= 1099511628211ULL;
+                }
+            };
+            fnv_update(abs_tus[tu].data(), abs_tus[tu].size());
+            if (h_tus[tu].pp_len > 0u &&
+                (uint64_t)h_tus[tu].pp_off + h_tus[tu].pp_len <= (uint64_t)ts.src_size) {
+                fnv_update(ts.d_src + h_tus[tu].pp_off, h_tus[tu].pp_len);
+            }
+            char tu_hash_hex[32];
+            snprintf(tu_hash_hex, sizeof(tu_hash_hex), "%016llx", (unsigned long long)tu_hash);
+
             builder.begin_tu();
             uint32_t bss_size = 0u;
-            std::vector<uint32_t> map = export_decl_tu_to_arm64_builder(decl, tu, ts, builder, &bss_size);
+            std::vector<uint32_t> map = export_decl_tu_to_arm64_builder(decl, tu, ts, builder, &bss_size, opts.emit_elf64);
             const DeclTuSlice& dsl = decl.slice(tu);
             uint32_t const_al = gpucc_max_u32(8u, dsl.rodata_max_align);
             uint32_t data_al = gpucc_max_u32(8u, dsl.data_max_align);
@@ -249,14 +281,16 @@ bool gpucc_compile_metal(
                 for (uint32_t s = tu_sym_start_before; s < sym_end; s++) {
                     const ObjSymInput& os = builder.in.syms[s];
                     const uint8_t* np = builder.in.sym_names.data() + os.name_off;
-                    if (os.add_underscore != 0u) {
+                    if (opts.emit_elf64) {
+                        if (os.add_underscore == 0u && os.name_len == nl && memcmp(np, name, nl) == 0) return s;
+                    } else if (os.add_underscore != 0u) {
                         if (os.name_len == nl && memcmp(np, name, nl) == 0) return s;
                     } else {
                         if (os.name_len == nl + 1u && np[0] == '_' &&
                             memcmp(np + 1, name, nl) == 0) return s;
                     }
                 }
-                return builder.add_sym(name, OBJ_SEC_UNDEF, OBJ_LINK_EXTERN, true, 0u);
+                return builder.add_sym(name, OBJ_SEC_UNDEF, OBJ_LINK_EXTERN, !opts.emit_elf64, 0u);
             };
 
             uint32_t j0 = cgout.tu_job_start[tu];
@@ -274,7 +308,7 @@ bool gpucc_compile_metal(
                     if (rs.ro_off + rs.ro_len > js.ro_size) {
                         return fail("gpucc: local ro symbol out of range");
                     }
-                    std::string nm = "Lro$" + std::to_string((unsigned long long)ji) + "$" +
+                    std::string nm = "lro$" + std::to_string((unsigned long long)ji) + "$" +
                                      std::to_string(k);
                     ro_sym_ids[k] = builder.add_sym(nm.c_str(), OBJ_SEC_CONST,
                                                    OBJ_LINK_LOCAL, false,
@@ -331,7 +365,8 @@ bool gpucc_compile_metal(
                 uint32_t ext_map_off = (uint32_t)ext_map_flat.size();
                 for (uint32_t k = 0u; k < js.num_ext_syms; k++) {
                     CgExtSym ex = hext[js.extsym_base + k];
-                    if ((uint64_t)ex.name_off + ex.name_len > (uint64_t)ts.src_size)
+                    if (ex.name_off != CG_EXTSYM_ASM_TAG &&
+                        (uint64_t)ex.name_off + ex.name_len > (uint64_t)ts.src_size)
                         return fail("gpucc: ext sym name out of range");
                     ext_map_flat.push_back(UINT32_MAX);
                 }
@@ -401,8 +436,65 @@ bool gpucc_compile_metal(
                         uint32_t exi = idx - CG_HELPER_COUNT;
                         if (exi < js.num_ext_syms && ext_map_flat[ext_map_off + exi] == UINT32_MAX) {
                             CgExtSym ex = hext[js.extsym_base + exi];
-                            std::string exname(ts.d_src + ex.name_off, ex.name_len);
-                            ext_map_flat[ext_map_off + exi] = find_or_add_extern(exname.c_str());
+                            if (ex.name_off == CG_EXTSYM_ASM_TAG) {
+                                uint32_t soff = ex.name_len;
+                                if ((uint64_t)soff + sizeof(CgAsmSite) > (uint64_t)js.sinit_cap) {
+                                    return fail("gpucc: inline asm site offset out of range");
+                                }
+                                HostAsmSiteInfo info;
+                                info.sym_name = std::string("Lasm_") + tu_hash_hex + "_" +
+                                                std::to_string((unsigned long long)ji) + "_" +
+                                                std::to_string(exi);
+                                info.unique_id = next_asm_uid++;
+                                const uint8_t* hsinit_ptr = cgout.sinit.ptr<uint8_t>();
+                                memcpy(&info.site, hsinit_ptr + js.sinit_base + soff, sizeof(CgAsmSite));
+                                if ((uint64_t)soff + sizeof(CgAsmSite) +
+                                    (uint64_t)info.site.num_ops * sizeof(CgAsmOp) > (uint64_t)js.sinit_cap) {
+                                    return fail("gpucc: inline asm ops out of range");
+                                }
+                                info.ops.resize(info.site.num_ops);
+                                if (info.site.num_ops > 0u) {
+                                    memcpy(info.ops.data(),
+                                           hsinit_ptr + js.sinit_base + soff + sizeof(CgAsmSite),
+                                           (size_t)info.site.num_ops * sizeof(CgAsmOp));
+                                }
+                                // Promote any static TU symbol referenced as a sym_imm operand so
+                                // the separately-assembled inline-asm helper can bind to it at ld -r.
+                                for (const auto& aop : info.ops) {
+                                    if (aop.kind != 4u || aop.sym_len == 0u) continue;
+                                    const SymRec* tsyms = decl.tu_syms(tu);
+                                    for (uint32_t ti = 0; ti < dsl.num_syms; ti++) {
+                                        if (map[ti] == UINT32_MAX) continue;
+                                        const SymRec& sr = tsyms[ti];
+                                        if (sr.is_synth_name == 0u && sr.name_len == aop.sym_len &&
+                                            memcmp(ts.d_src + sr.name_off, ts.d_src + aop.sym_off, aop.sym_len) == 0) {
+                                            ObjSymInput& psym = builder.in.syms[map[ti]];
+                                            if (psym.linkage == OBJ_LINK_LOCAL) {
+                                                psym.linkage = OBJ_LINK_GLOBAL;
+                                                std::string sname((const char*)builder.in.sym_names.data() + psym.name_off,
+                                                                  psym.name_len);
+                                                auto& lz = tu_localize_syms[tu];
+                                                if (std::find(lz.begin(), lz.end(), sname) == lz.end()) {
+                                                    lz.push_back(sname);
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                {
+                                    const std::string& lname = info.sym_name;
+                                    auto& lz = tu_localize_syms[tu];
+                                    if (std::find(lz.begin(), lz.end(), lname) == lz.end()) {
+                                        lz.push_back(lname);
+                                    }
+                                }
+                                ext_map_flat[ext_map_off + exi] = find_or_add_extern(info.sym_name.c_str());
+                                tu_asm_sites[tu].push_back(std::move(info));
+                            } else {
+                                std::string exname(ts.d_src + ex.name_off, ex.name_len);
+                                ext_map_flat[ext_map_off + exi] = find_or_add_extern(exname.c_str());
+                            }
                         }
                     }
                 }
@@ -430,32 +522,43 @@ bool gpucc_compile_metal(
             for (uint32_t h = 0; h < CG_HELPER_COUNT; h++) {
                 helper_map_flat[tu_helper_map_off + h] = helper_ids[h];
             }
-            // Resolve __attribute__((alias("target"))) symbols in this TU
+            // Resolve __attribute__((alias("target"))) symbols in this TU.
+            // Iterate up to 8 passes so alias chains (a -> b -> f) resolve
+            // regardless of declaration order; skip targets still undefined.
             {
                 const SymRec* tsyms = decl.tu_syms(tu);
-                for (uint32_t si = 0; si < dsl.num_syms; si++) {
-                    const SymRec& s = tsyms[si];
-                    if (s.is_alias == 0u || s.asm_name_len == 0u || map[si] == UINT32_MAX) continue;
-                    std::string target_name(ts.d_src + s.asm_name_off, (size_t)s.asm_name_len);
-                    uint32_t target_bs = UINT32_MAX;
-                    for (uint32_t ti = 0; ti < dsl.num_syms; ti++) {
-                        if (ti == si || map[ti] == UINT32_MAX) continue;
-                        const SymRec& ts_rec = tsyms[ti];
-                        if (ts_rec.kind == SYM_TYPEDEF || ts_rec.kind == SYM_ENUMVAL || ts_rec.kind == SYM_TAG) continue;
-                        if (ts_rec.is_synth_name == 0u && ts_rec.name_len == target_name.size() &&
-                            memcmp(ts.d_src + ts_rec.name_off, target_name.data(), target_name.size()) == 0) {
-                            target_bs = map[ti];
-                            break;
+                for (int pass = 0; pass < 8; pass++) {
+                    bool changed = false;
+                    for (uint32_t si = 0; si < dsl.num_syms; si++) {
+                        const SymRec& s = tsyms[si];
+                        if (s.is_alias == 0u || s.asm_name_len == 0u || map[si] == UINT32_MAX) continue;
+                        ObjSymInput& dst = builder.in.syms[map[si]];
+                        if (dst.section != OBJ_SEC_UNDEF) continue; // already resolved
+                        std::string target_name(ts.d_src + s.asm_name_off, (size_t)s.asm_name_len);
+                        uint32_t target_bs = UINT32_MAX;
+                        for (uint32_t ti = 0; ti < dsl.num_syms; ti++) {
+                            if (ti == si || map[ti] == UINT32_MAX) continue;
+                            const SymRec& ts_rec = tsyms[ti];
+                            if (ts_rec.kind == SYM_TYPEDEF || ts_rec.kind == SYM_ENUMVAL || ts_rec.kind == SYM_TAG) continue;
+                            if (ts_rec.is_synth_name == 0u && ts_rec.name_len == target_name.size() &&
+                                memcmp(ts.d_src + ts_rec.name_off, target_name.data(), target_name.size()) == 0) {
+                                target_bs = map[ti];
+                                break;
+                            }
+                        }
+                        if (target_bs != UINT32_MAX) {
+                            const ObjSymInput& src = builder.in.syms[target_bs];
+                            if (src.section == OBJ_SEC_UNDEF) continue; // wait for another pass
+                            dst.section = src.section;
+                            dst.func_idx = src.func_idx;
+                            dst.value = src.value;
+                            if (dst.linkage != OBJ_LINK_GLOBAL) {
+                                dst.linkage = (s.linkage == LINK_STATIC) ? OBJ_LINK_LOCAL : OBJ_LINK_GLOBAL;
+                            }
+                            changed = true;
                         }
                     }
-                    if (target_bs != UINT32_MAX) {
-                        ObjSymInput& dst = builder.in.syms[map[si]];
-                        const ObjSymInput& src = builder.in.syms[target_bs];
-                        dst.section = src.section;
-                        dst.func_idx = src.func_idx;
-                        dst.value = src.value;
-                        dst.linkage = (s.linkage == LINK_STATIC) ? OBJ_LINK_LOCAL : OBJ_LINK_GLOBAL;
-                    }
+                    if (!changed) break;
                 }
             }
             builder.set_section_aligns(const_al, data_al, bss_al);
@@ -491,7 +594,8 @@ bool gpucc_compile_metal(
             : 0u;
         if (!run_gpu_arm64_macho_metal_direct(builder.in, cgout.ops.buf,
                                               external_ops_count, true, out_macho,
-                                              &lower_gpu, &macho_gpu, &backend_wall, &err)) {
+                                              &lower_gpu, &macho_gpu, &backend_wall, &err,
+                                              opts.emit_elf64)) {
             return fail("gpucc: " + err);
         }
         prof.lower_gpu_ms = lower_gpu;
@@ -499,6 +603,33 @@ bool gpucc_compile_metal(
         prof.backend_wall_ms = backend_wall;
         prof.total_code_words = out_macho.total_code_words;
         prof.total_obj_bytes = out_macho.total_obj_bytes;
+
+        // ---------------- Stage 5b: Host ARM64 Inline/File-Scope Asm Merge (only if used) ----------------
+        for (uint32_t tu = 0; tu < num_tus; tu++) {
+            uint32_t t0 = h_tus[tu].tok_start;
+            uint32_t t1 = t0 + h_tus[tu].tok_count;
+            std::vector<std::string> file_asms = asm_extract_file_scope(ts, t0, t1);
+            if (file_asms.empty() && tu_asm_sites[tu].empty()) continue;
+
+            std::string asm_src;
+            std::string aerr;
+            if (!asm_build_tu_source(ts, file_asms, tu_asm_sites[tu], opts.emit_elf64, asm_src, aerr)) {
+                return fail("gpucc: " + aerr);
+            }
+            std::vector<uint8_t> merged;
+            if (!asm_assemble_and_merge_tu(out_macho.obj_ptr(tu), out_macho.obj_size(tu),
+                                           asm_src, opts.emit_elf64, tu_localize_syms[tu],
+                                           merged, aerr)) {
+                return fail("gpucc: " + aerr);
+            }
+            if (out_macho.override_objs.size() < num_tus) out_macho.override_objs.resize(num_tus);
+            out_macho.override_objs[tu] = std::move(merged);
+        }
+        if (!out_macho.override_objs.empty()) {
+            uint64_t tot = 0;
+            for (uint32_t tu = 0; tu < num_tus; tu++) tot += out_macho.obj_size(tu);
+            prof.total_obj_bytes = tot;
+        }
         ok = true;
     }
 
