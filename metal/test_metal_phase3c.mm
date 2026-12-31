@@ -1063,6 +1063,91 @@ static void run_bench_batch(int num_tus) {
     (void)last_prof;
 }
 
+static void run_test11_zlib_regressions() {
+    printf("\n=== Test 11: Lvalue/void/struct ternary & unsized local arrays (zlib regressions) ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string cpath = wd + "/t11_zlib_reg.c";
+    std::string exe = wd + "/t11_zlib_reg";
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+    const char* src = R"C(
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+struct State { unsigned pending; unsigned avail; };
+struct Pair { int x; int y; };
+
+static int g_void_hits = 0;
+static void bump_a(void) { g_void_hits += 10; }
+static void bump_b(void) { g_void_hits += 1; }
+
+static unsigned pick_len(struct State *s) {
+    return s->pending > s->avail ? s->avail : s->pending;
+}
+
+static int pick_byte(int fail, unsigned char c) {
+    unsigned char buf[1];
+    buf[0] = c;
+    return fail ? -1 : buf[0];
+}
+
+static int check_unsized_locals(void) {
+    static const char my_ver[] = "1.4.0.1-motley";
+    static const unsigned long init[] = {0, 0x9abcdef0UL, 0xffffffffUL};
+    static const char *sizes[] = {"16 bits", "32 bits", "64 bits", "other"};
+    static const char *types[] = {"uInt", "uLong", "voidpf", "z_off_t"};
+    const char auto_str[] = "hello_auto";
+    int auto_arr[] = { [2] = 30, [0] = 10, [1] = 20 };
+
+    if (sizeof(my_ver) != 15) return 1;
+    if (my_ver[0] != '1' || strcmp(my_ver, "1.4.0.1-motley") != 0) return 2;
+    if (sizeof(init) != 3 * sizeof(unsigned long) || init[1] != 0x9abcdef0UL) return 3;
+    if (sizeof(sizes) != 4 * sizeof(const char*) || strcmp(sizes[2], "64 bits") != 0) return 4;
+    if (sizeof(types) != 4 * sizeof(const char*) || strcmp(types[3], "z_off_t") != 0) return 5;
+    if (sizeof(auto_str) != 11 || strcmp(auto_str, "hello_auto") != 0) return 6;
+    if (sizeof(auto_arr) != 12 || auto_arr[0] != 10 || auto_arr[2] != 30) return 7;
+    return 0;
+}
+
+int main(void) {
+    struct State s1 = { 100, 42 }, s2 = { 17, 42 };
+    if (pick_len(&s1) != 42 || pick_len(&s2) != 17) return 10;
+    if (pick_byte(1, ' ') != -1 || pick_byte(0, ' ') != ' ') return 11;
+
+    1 ? bump_a() : bump_b();
+    0 ? bump_a() : bump_b();
+    if (g_void_hits != 11) return 12;
+
+    struct Pair p1 = { 3, 4 }, p2 = { 7, 8 };
+    struct Pair pr = (s1.pending > s1.avail) ? p1 : p2;
+    if (pr.x != 3 || pr.y != 4) return 13;
+
+    int rc = check_unsized_locals();
+    if (rc != 0) return 20 + rc;
+
+    errno = 0;
+    int fd = open("/nonexistent_gpucc_path_xyz", O_RDONLY);
+    if (fd != -1 || errno != ENOENT) return 30;
+    if (stderr == NULL || stdout == NULL) return 31;
+
+    printf("T11 PASS\n");
+    return 0;
+}
+)C";
+    check(write_text(cpath, src), "t11: write C source");
+    CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(cpath) + " -o " + sh_quote(exe) + " 2>&1");
+    check(comp.exit_code == 0, "t11: gpucc-metal compile ok: " + comp.output);
+    if (comp.exit_code == 0) {
+        CmdResult rr = run_cmd(sh_quote(exe) + " 2>&1");
+        check(rr.exit_code == 0, "t11: native run exit 0: " + rr.output);
+        check(rr.output.find("T11 PASS") != std::string::npos, "t11: stdout T11 PASS");
+    }
+    if (g_fail == fails_before) printf("  Test 11: PASS (lvalue/void/struct ternary, unsized local arrays, Darwin POSIX headers)\n");
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -1089,6 +1174,7 @@ int main(int argc, char** argv) {
     run_test8_static_ptr_init();
     run_test9_binary_archive_cache();
     run_test10_pool_stress();
+    run_test11_zlib_regressions();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

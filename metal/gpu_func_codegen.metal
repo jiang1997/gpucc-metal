@@ -4212,6 +4212,70 @@ inline void cg_step_return(device CgEnv* E, device CgFrame* F) {
 }
 
 // ============================================================
+// Deduce length of unsized local array (T a[] = "..." or { ... })
+// ============================================================
+inline uint cg_deduce_unsized_array_tid(device CgEnv* E, uint tid, uint init_pos) {
+    TypeRec tr = cg_trec(E, tid);
+    if (tr.kind != TY_ARRAY || tr.is_complete != 0u) return tid;
+    uint et = tr.base;
+    uchar ek = cg_kind(E, et);
+    uint p = init_pos;
+    // String literal initializer for char/unsigned char array: char s[] = "abc" or {"abc"}
+    if ((ek == TY_I8 || ek == TY_U8) &&
+        (cgk(E, p) == (uchar)TK_STR || (cgk(E, p) == (uchar)TK_LBRACE && cgk(E, p + 1u) == (uchar)TK_STR))) {
+        if (cgk(E, p) == (uchar)TK_LBRACE) p++;
+        uint total = 0u;
+        while (p <= E->body_end && cgk(E, p) == (uchar)TK_STR) {
+            uint wn = 0u;
+            decl_decode_str_token(E->src, E->tok_off[p], E->tok_len[p],
+                                  (device uchar*)0, 0xFFFFFFFFu, &wn);
+            total += wn;
+            p++;
+        }
+        return cg_make_array(E, et, total + 1u);
+    }
+    if (cgk(E, p) == (uchar)TK_LBRACE) {
+        uint end_b = cg_find_match(E, p);
+        if (end_b <= p) return tid;
+        uint q = p + 1u;
+        uint cur = 0u;
+        uint max_len = 0u;
+        uint guard = 0u;
+        while (q < end_b && guard < 16384u) {
+            guard++;
+            if (cgk(E, q) == (uchar)TK_LBRACK) {
+                uint m = cg_find_match(E, q);
+                if (m > q && m < end_b) {
+                    ulong idx = 0UL; uint ok = 0u;
+                    cg_simple_const_range(E, q + 1u, m, &idx, &ok);
+                    if (ok != 0u && idx < 0x1000000UL) cur = (uint)idx;
+                    q = m + 1u;
+                    if (q < end_b && cgk(E, q) == (uchar)TK_ASSIGN) q++;
+                }
+            }
+            if (cur + 1u > max_len) max_len = cur + 1u;
+            cur++;
+            // Skip to next top-level comma or end_b
+            int dp = 0, db = 0, dc = 0;
+            while (q < end_b) {
+                uchar k = cgk(E, q);
+                if (k == (uchar)TK_LPAREN) dp++;
+                else if (k == (uchar)TK_RPAREN && dp > 0) dp--;
+                else if (k == (uchar)TK_LBRACK) db++;
+                else if (k == (uchar)TK_RBRACK && db > 0) db--;
+                else if (k == (uchar)TK_LBRACE) dc++;
+                else if (k == (uchar)TK_RBRACE && dc > 0) dc--;
+                else if (k == (uchar)TK_COMMA && dp == 0 && db == 0 && dc == 0) { q++; break; }
+                q++;
+            }
+        }
+        if (max_len == 0u) max_len = 1u;
+        return cg_make_array(E, et, max_len);
+    }
+    return tid;
+}
+
+// ============================================================
 // Local declaration frame
 // ============================================================
 inline void cg_step_decl(device CgEnv* E, device CgFrame* F) {
@@ -4284,6 +4348,11 @@ inline void cg_step_decl(device CgEnv* E, device CgFrame* F) {
         }
         if ((stor & 1u) != 0u) {
             if (E->num_static_vars >= E->static_cap) { cg_set_overflow(E, CG_OVF_STATIC); return; }
+            if (cgk(E, E->pos) == (uchar)TK_ASSIGN) {
+                tid = cg_deduce_unsized_array_tid(E, tid, E->pos + 1u);
+                if (E->fatal) return;
+                F->c = tid;
+            }
             uint idx = E->num_static_vars++;
             uint sz = cg_tsize(E, tid); if (sz == 0u) sz = 1u;
             uint al = cg_talign(E, tid);
@@ -4326,6 +4395,12 @@ inline void cg_step_decl(device CgEnv* E, device CgFrame* F) {
             cg_push(E, (uchar)FR_EXPR);
             F->state = 4u;
             return;
+        }
+        if (cgk(E, E->pos) == (uchar)TK_ASSIGN) {
+            tid = cg_deduce_unsized_array_tid(E, tid, E->pos + 1u);
+            if (E->fatal) return;
+            F->c = tid;
+            tidk = cg_kind(E, tid);
         }
         uint sz = cg_tsize(E, tid); if (sz == 0u) sz = 1u;
         if (tidk == TY_STRUCT || tidk == TY_UNION || tidk == TY_ARRAY) sz = (sz + 7u) & ~7u;
@@ -4942,8 +5017,16 @@ inline void cg_step_cond(device CgEnv* E, device CgFrame* F) {
         return;
     }
     if (F->state == 2u) {
-        CgVal thenv = E->ret_val;
-        cg_move_scalar_slot(E, (int)F->d, thenv.slot, thenv.tid);
+        CgVal thenv = cg_to_rvalue(E, E->ret_val);
+        uint tk = cg_kind(E, thenv.tid);
+        if (thenv.tid != TID_VOID) {
+            if (tk == TY_STRUCT || tk == TY_UNION) {
+                cg_op(E, (uchar)A64_IR_LDR64, (uchar)A64_X0, (uchar)A64_X29, 0, 0, (ulong)(long)thenv.slot);
+                cg_op(E, (uchar)A64_IR_STR64, (uchar)A64_X0, (uchar)A64_X29, 0, 0, (ulong)(long)(int)F->d);
+            } else {
+                cg_move_scalar_slot(E, (int)F->d, thenv.slot, thenv.tid);
+            }
+        }
         cg_mov_imm32(E, (uchar)A64_X0, 1u);
         cg_op(E, (uchar)A64_IR_STR32, (uchar)A64_X0, (uchar)A64_X29, 0, 0, (ulong)(long)(int)F->e);
         F->f = thenv.tid;
@@ -4956,13 +5039,33 @@ inline void cg_step_cond(device CgEnv* E, device CgFrame* F) {
         return;
     }
     // state 3: else branch parsed
-    CgVal elsev = E->ret_val;
-    cg_move_scalar_slot(E, (int)F->d, elsev.slot, elsev.tid);
+    CgVal elsev = cg_to_rvalue(E, E->ret_val);
+    uint ek = cg_kind(E, elsev.tid);
+    if (elsev.tid != TID_VOID) {
+        if (ek == TY_STRUCT || ek == TY_UNION) {
+            cg_op(E, (uchar)A64_IR_LDR64, (uchar)A64_X0, (uchar)A64_X29, 0, 0, (ulong)(long)elsev.slot);
+            cg_op(E, (uchar)A64_IR_STR64, (uchar)A64_X0, (uchar)A64_X29, 0, 0, (ulong)(long)(int)F->d);
+        } else {
+            cg_move_scalar_slot(E, (int)F->d, elsev.slot, elsev.tid);
+        }
+    }
     cg_mov_imm32(E, (uchar)A64_X0, 0u);
     cg_op(E, (uchar)A64_IR_STR32, (uchar)A64_X0, (uchar)A64_X29, 0, 0, (ulong)(long)(int)F->e);
     cg_label_op(E, F->c);
     uint tt = F->f;
     uint et = elsev.tid;
+    if (tt == TID_VOID || et == TID_VOID) {
+        cg_return_val(E, cg_make_void_val());
+        return;
+    }
+    uint ttk = cg_kind(E, tt);
+    if (ttk == TY_STRUCT || ttk == TY_UNION) {
+        CgVal res;
+        res.tid = tt; res.slot = (int)F->d; res.kind = CG_VK_AGG; res.flags = 0u;
+        res.sym_aux = 0u; res.bf_off = 0u; res.bf_width = 0u;
+        cg_return_val(E, res);
+        return;
+    }
     uint ct;
     if (tt == et) ct = tt;
     else if (cg_is_float_tid(E, tt) || cg_is_float_tid(E, et)) ct = cg_usual_arith(E, tt, et);
