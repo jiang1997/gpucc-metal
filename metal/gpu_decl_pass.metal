@@ -518,11 +518,15 @@ inline ExprVal decl_ex_binary(device DeclEnv* E, uchar kind, ExprVal a, ExprVal 
         return decl_ex_int_raw((ulong)r, 4u, 0u);
     }
     if (a.is_float != 0u || b.is_float != 0u) {
+        ExprVal fa = decl_ex_to_float64(a);
+        ExprVal fb = decl_ex_to_float64(b);
+        if (kind == (uchar)TK_PLUS)  return decl_ex_make_float(f64_bits_add(fa.u, fb.u));
+        if (kind == (uchar)TK_MINUS) return decl_ex_make_float(f64_bits_sub(fa.u, fb.u));
+        if (kind == (uchar)TK_STAR)  return decl_ex_make_float(f64_bits_mul(fa.u, fb.u));
+        if (kind == (uchar)TK_SLASH) return decl_ex_make_float(f64_bits_div(fa.u, fb.u));
         if (kind == (uchar)TK_EQ || kind == (uchar)TK_NE ||
             kind == (uchar)TK_LT || kind == (uchar)TK_LE ||
             kind == (uchar)TK_GT || kind == (uchar)TK_GE) {
-            ExprVal fa = decl_ex_to_float64(a);
-            ExprVal fb = decl_ex_to_float64(b);
             int cmp = decl_f64_cmp_bits(fa.u, fb.u);
             int r = 0;
             if (kind == (uchar)TK_EQ) r = (cmp == 0) ? 1 : 0;
@@ -1088,7 +1092,7 @@ inline void decl_classify_int_literal(device DeclEnv* E, uint pos, ulong v,
     uint has_u = ((fl & (ushort)TF_UNSIGNED) != 0u) ? 1u : 0u;
     uint has_l = ((fl & ((ushort)TF_LONG | (ushort)TF_LLONG)) != 0u) ? 1u : 0u;
     if (has_u != 0u) {
-        if (v <= 0xFFFFFFFFUL) { *out_width = 4u; *out_uns = 1u; }
+        if (has_l == 0u && v <= 0xFFFFFFFFUL) { *out_width = 4u; *out_uns = 1u; }
         else { *out_width = 8u; *out_uns = 1u; }
         return;
     }

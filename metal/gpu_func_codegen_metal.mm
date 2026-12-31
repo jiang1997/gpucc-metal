@@ -100,10 +100,16 @@ bool run_gpu_func_codegen_metal(
             s.params_count = fj.params_count;
             s.is_variadic = fj.is_variadic ? 1u : 0u;
 
+            uint32_t body_bytes = 0u;
+            if (fj.body_end < ts.total_tokens && fj.body_start <= fj.body_end &&
+                ts.d_off[fj.body_end] >= ts.d_off[fj.body_start]) {
+                body_bytes = (ts.d_off[fj.body_end] - ts.d_off[fj.body_start]) +
+                             ts.d_len[fj.body_end];
+            }
             uint32_t op_cap = 512u + ntok * 24u;
-            uint32_t ro_cap = 512u + ntok * 4u;
+            uint32_t ro_cap = 512u + ntok * 4u + body_bytes;
             uint32_t static_cap = 8u + ntok / 16u;
-            uint32_t sinit_cap = 256u + ntok * 4u;
+            uint32_t sinit_cap = 256u + ntok * 4u + body_bytes / 2u;
             uint32_t srel_cap = 64u + ntok / 8u;
             uint32_t ltype_cap = 48u + ntok / 2u;
             uint32_t lfield_cap = 32u;

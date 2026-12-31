@@ -1801,7 +1801,7 @@ struct UB11 ub = {1, 2};
         ex += "1;\n";
         expect_fail(ex, ">64-term expression stack overflow");
     }
-    expect_fail("int g = (int)(1.5 + 2.0);\n", "unsupported float binary arithmetic");
+    expect_fail("int g = (int)(1.5 & 2.0);\n", "unsupported float bitwise arithmetic");
     expect_fail("int g = (int)((unsigned __int128)1 << 70);\n", "unsupported >64-bit int128 shift");
     expect_fail("int prod[1073741824];\n", "array extent product overflow");
     expect_fail("int arr[4]; int *ap = &arr[1] + 2000000000;\n", "address addend exceeds int32");

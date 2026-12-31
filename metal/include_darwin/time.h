@@ -5,8 +5,19 @@
 
 typedef long time_t;
 typedef unsigned long clock_t;
+typedef int clockid_t;
 
 #define CLOCKS_PER_SEC 1000000L
+#define CLOCK_REALTIME  0
+#define CLOCK_MONOTONIC 6
+
+#ifndef _GPUCC_DARWIN_TIMESPEC_DEFINED
+#define _GPUCC_DARWIN_TIMESPEC_DEFINED
+struct timespec {
+    time_t tv_sec;
+    long tv_nsec;
+};
+#endif
 
 struct tm {
     int tm_sec;
@@ -31,5 +42,7 @@ struct tm *localtime(const time_t *timer);
 struct tm *gmtime_r(const time_t *timer, struct tm *result);
 struct tm *localtime_r(const time_t *timer, struct tm *result);
 size_t strftime(char *s, size_t maxsize, const char *format, const struct tm *timeptr);
+int clock_gettime(clockid_t clk_id, struct timespec *tp);
+int nanosleep(const struct timespec *req, struct timespec *rem);
 
 #endif

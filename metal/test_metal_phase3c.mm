@@ -1209,6 +1209,91 @@ int main(void) {
     if (g_fail == fails_before) printf("  Test 12: PASS (local nested struct/union, __builtin_inf/nan, setjmp/longjmp)\n");
 }
 
+static void run_test13_realworld_regressions() {
+    printf("\n=== Test 13: Real-World Regressions (cJSON/lz4/md4c/stb) ===\n");
+    int fails_before = g_fail;
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+    std::string tmp = make_work_dir();
+    std::string cpath = tmp + "/t13.c";
+    std::string exe = tmp + "/t13";
+    const char* src = R"C(
+#include <stdio.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <math.h>
+#include <sys/stat.h>
+
+/* 1. lz4 bench.c: 1ULL << 33 in Phase 3B static const (ULL must be 64-bit) */
+static const size_t g_max_mem =
+    (sizeof(size_t) == 4) ? (2u * 1024u * 1024u)
+                          : (size_t)(1ULL << ((sizeof(size_t) * 8) - 31));
+
+/* 2. stb_image.h: global static float binary arithmetic (1.0f / 2.2f) */
+static float g_gamma_inv = 1.0f / 2.2f;
+static double g_dmath = (1.5 + 2.25) * 4.0 - 3.0 / 2.0;
+
+/* 3. cJSON misc_tests: 10,000-deep recursion must fit in default 8MB stack */
+static int deep_rec(int depth, int acc) {
+    int a = depth + 1;
+    int b = acc ^ (depth & 7);
+    int c = (a > 0) ? (b + 1) : (b - 1);
+    int d = (c & 1) ? (c + 2) : (c + 3);
+    if (depth >= 10000) return d;
+    return deep_rec(depth + 1, (d & 0xFFFF));
+}
+
+/* 4. md4c + stb_image_write: local static sizeof(arr)/sizeof((arr)[0]) & float array fold */
+static int test_local_statics(void) {
+    static const unsigned MAP1[] = { (0x41 | 0x40000000u), (0x5a | 0x80000000u), 0xb5u, 0xc0u };
+    static const struct {
+        const unsigned *ptr;
+        size_t cnt;
+    } LIST[] = {
+        { MAP1, sizeof(MAP1) / sizeof((MAP1)[0]) }
+    };
+    static const float AASF[] = {
+        1.0f * 2.828427125f,
+        1.387039845f * 2.828427125f,
+        -2.5f / 5.0f,
+        1 + 2.5f
+    };
+    if (LIST[0].cnt != 4) return 1;
+    if (LIST[0].ptr[0] != 0x40000041u || LIST[0].ptr[2] != 0xb5u) return 2;
+    if (fabs((double)AASF[0] - 2.828427125) > 1e-5) return 3;
+    if (fabs((double)AASF[1] - 3.923141145) > 1e-4) return 4;
+    if (fabs((double)AASF[2] - (-0.5)) > 1e-6) return 5;
+    if (fabs((double)AASF[3] - 3.5) > 1e-6) return 6;
+    return 0;
+}
+
+int main(void) {
+    if (g_max_mem != (1ULL << 33)) { printf("FAIL max_mem=%zu\n", g_max_mem); return 1; }
+    if (fabs((double)g_gamma_inv - (1.0 / 2.2)) > 1e-6) { printf("FAIL gamma=%f\n", g_gamma_inv); return 2; }
+    if (fabs(g_dmath - 13.5) > 1e-12) { printf("FAIL dmath=%f\n", g_dmath); return 3; }
+    int r = deep_rec(0, 1);
+    if (r == 0) { printf("FAIL deep_rec\n"); return 4; }
+    int ls = test_local_statics();
+    if (ls != 0) { printf("FAIL local_statics=%d\n", ls); return 5; }
+    struct stat st;
+    if (stat("/tmp", &st) != 0 || !S_ISDIR(st.st_mode)) { printf("FAIL stat\n"); return 6; }
+    int sx = 0, sy = 0;
+    if (sscanf("42 -7", "%d %d", &sx, &sy) != 2 || sx != 42 || sy != -7) { printf("FAIL sscanf\n"); return 7; }
+    printf("T13 PASS\n");
+    return 0;
+}
+)C";
+    check(write_text(cpath, src), "t13: write C source");
+    CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(cpath) + " -lm -o " + sh_quote(exe) + " 2>&1");
+    check(comp.exit_code == 0, "t13: gpucc-metal compile ok: " + comp.output);
+    if (comp.exit_code == 0) {
+        CmdResult rr = run_cmd(sh_quote(exe) + " 2>&1");
+        check(rr.exit_code == 0, "t13: native run exit 0: " + rr.output);
+        check(rr.output.find("T13 PASS") != std::string::npos, "t13: stdout T13 PASS");
+    }
+    if (g_fail == fails_before) printf("  Test 13: PASS (temp-slot reuse, ULL const, float const fold, sizeof(arr), stat/sscanf)\n");
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -1237,6 +1322,7 @@ int main(int argc, char** argv) {
     run_test10_pool_stress();
     run_test11_zlib_regressions();
     run_test12_lua_regressions();
+    run_test13_realworld_regressions();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

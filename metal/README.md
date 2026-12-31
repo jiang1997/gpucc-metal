@@ -147,3 +147,19 @@ metatables/operator overloading, 64-bit bitwise/integer division, `pcall`/`error
 Warm-archive build time for all 33 files + link on M4 is ~1.89 s (backend
 lowering + Mach-O emit for 1,099 functions: ~58 ms; single-thread-latency-bound
 on the monolithic VM file `lvm.c`, vs ~561 ms for `clang -O0`).
+
+## Additional real-world C projects verified on Apple M4
+
+All projects below were compiled unmodified from upstream source with
+`gpucc-metal` and executed natively on Apple M4 against their official test
+suites or byte-for-byte Clang output diffs:
+
+| Project | TUs | Tokens | Functions | AArch64 Insn | Mach-O Size | Native M4 Verification |
+|---------|----:|-------:|----------:|-------------:|------------:|------------------------|
+| `madler/zlib` 1.4.0.1 | 16 | 106,654 | 179 | 282,220 | 1.25 MB | Official `test/example.c` 100% PASS |
+| `lua/lua` v5.4.7 | 33 | 369,879 | 1,099 | 598,905 | 2.83 MB | Full native `lua` interpreter (GC, coroutines, `pcall`, `string.dump`, `utf8`, I/O) |
+| `DaveGamble/cJSON` | 3 (+20 suites) | 31,980 | 154 | 48,182 | 235 KB | `test.c` exact Clang diff + **20/20** official Unity suites (default 8 MB stack) |
+| `lz4/lz4` v1.12.0 (lib + CLI) | 12 | 141,270 | 695 | 286,658 | 1.41 MB | Full native `lz4` CLI (`-1`/`-9`/`-d`/`-t`/`-b1`/`-b9`) + LZ4/HC/Frame/XXH32/64 exact Clang diff |
+| `mity/md4c` 0.5.2 (lib + `md2html`) | 5 | 100,736 | 175 | 188,166 | 958 KB | **804/804** official CommonMark 0.31 + GFM + regression spec tests + exact HTML diff |
+| `nothings/stb` (`stb_image` + `write`) | 1 | 68,536 | 265 | 190,239 | 833 KB | Lossless PNG/BMP/TGA roundtrip + JPEG q95 decode/encode (MAD=2.98) |
+

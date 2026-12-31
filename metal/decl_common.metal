@@ -452,6 +452,170 @@ inline ulong f64_bits_neg(ulong d) {
     return d ^ 0x8000000000000000UL;
 }
 
+inline ulong f64_pack_round(ulong sign, int exp, ulong sig56, ulong sticky) {
+    if (sig56 == 0UL) return sign << 63;
+    if (exp < -1022) {
+        int sh = -1022 - exp;
+        if (sh >= 63) {
+            sticky |= (sig56 != 0UL) ? 1UL : 0UL;
+            sig56 = 0UL;
+        } else {
+            ulong lost_mask = (1UL << (uint)sh) - 1UL;
+            if ((sig56 & lost_mask) != 0UL) sticky = 1UL;
+            sig56 >>= (uint)sh;
+        }
+        ulong g = (sig56 >> 2) & 1UL;
+        ulong r = (sig56 >> 1) & 1UL;
+        ulong s = (sig56 & 1UL) | ((sticky != 0UL) ? 1UL : 0UL);
+        ulong mant = sig56 >> 3;
+        if (g != 0UL && (r != 0UL || s != 0UL || (mant & 1UL) != 0UL)) mant++;
+        if (mant >= (1UL << 52)) {
+            return (sign << 63) | (1UL << 52) | (mant & 0xFFFFFFFFFFFFFUL);
+        }
+        return (sign << 63) | (mant & 0xFFFFFFFFFFFFFUL);
+    }
+    ulong g = (sig56 >> 2) & 1UL;
+    ulong r = (sig56 >> 1) & 1UL;
+    ulong s = (sig56 & 1UL) | ((sticky != 0UL) ? 1UL : 0UL);
+    ulong mant = sig56 >> 3;
+    if (g != 0UL && (r != 0UL || s != 0UL || (mant & 1UL) != 0UL)) {
+        mant++;
+        if (mant >= (1UL << 53)) {
+            mant >>= 1;
+            exp++;
+        }
+    }
+    if (exp >= 1024) return (sign << 63) | 0x7FF0000000000000UL;
+    return (sign << 63) | ((ulong)(exp + 1023) << 52) | (mant & 0xFFFFFFFFFFFFFUL);
+}
+
+inline void f64_unpack_norm(ulong d, thread ulong* out_sign, thread int* out_exp, thread ulong* out_sig53) {
+    *out_sign = (d >> 63) & 1UL;
+    uint e = (uint)((d >> 52) & 0x7FFUL);
+    ulong f = d & 0xFFFFFFFFFFFFFUL;
+    if (e == 0u) {
+        if (f == 0UL) { *out_exp = -1022; *out_sig53 = 0UL; return; }
+        uint lz = (uint)clz(f);
+        uint sh = lz - 11u;
+        *out_sig53 = f << sh;
+        *out_exp = -1022 - (int)sh;
+        return;
+    }
+    *out_exp = (int)e - 1023;
+    *out_sig53 = (1UL << 52) | f;
+}
+
+inline ulong f64_bits_add(ulong a, ulong b) {
+    uint ea_raw = (uint)((a >> 52) & 0x7FFUL), eb_raw = (uint)((b >> 52) & 0x7FFUL);
+    ulong fa = a & 0xFFFFFFFFFFFFFUL, fb = b & 0xFFFFFFFFFFFFFUL;
+    ulong sa = (a >> 63) & 1UL, sb = (b >> 63) & 1UL;
+    if ((ea_raw == 0x7FFu && fa != 0UL) || (eb_raw == 0x7FFu && fb != 0UL)) return 0x7FF8000000000000UL;
+    if (ea_raw == 0x7FFu && eb_raw == 0x7FFu) return (sa == sb) ? a : 0x7FF8000000000000UL;
+    if (ea_raw == 0x7FFu) return a;
+    if (eb_raw == 0x7FFu) return b;
+    if ((a & 0x7FFFFFFFFFFFFFFFUL) == 0UL) return ((b & 0x7FFFFFFFFFFFFFFFUL) == 0UL) ? ((sa & sb) << 63) : b;
+    if ((b & 0x7FFFFFFFFFFFFFFFUL) == 0UL) return a;
+    int ea, eb; ulong siga, sigb;
+    f64_unpack_norm(a, &sa, &ea, &siga);
+    f64_unpack_norm(b, &sb, &eb, &sigb);
+    siga <<= 3; sigb <<= 3;
+    if (ea < eb || (ea == eb && siga < sigb)) {
+        ulong ts = sa; sa = sb; sb = ts;
+        int te = ea; ea = eb; eb = te;
+        ulong tg = siga; siga = sigb; sigb = tg;
+    }
+    int diff = ea - eb;
+    ulong sticky = 0UL;
+    if (diff >= 63) {
+        sticky = (sigb != 0UL) ? 1UL : 0UL;
+        sigb = 0UL;
+    } else if (diff > 0) {
+        ulong mask = (1UL << (uint)diff) - 1UL;
+        if ((sigb & mask) != 0UL) sticky = 1UL;
+        sigb >>= (uint)diff;
+    }
+    if (sa == sb) {
+        ulong res = siga + sigb;
+        if (res >= (1UL << 56)) {
+            sticky |= (res & 1UL);
+            res >>= 1;
+            ea++;
+        }
+        return f64_pack_round(sa, ea, res, sticky);
+    } else {
+        ulong res = siga - sigb;
+        if (sticky != 0UL) {
+            res -= 1UL;
+            res |= 1UL;
+        }
+        if (res == 0UL) return 0UL;
+        uint lz = (uint)clz(res);
+        if (lz > 8u) {
+            uint sh = lz - 8u;
+            res <<= sh;
+            ea -= (int)sh;
+        }
+        return f64_pack_round(sa, ea, res, 0UL);
+    }
+}
+
+inline ulong f64_bits_sub(ulong a, ulong b) {
+    return f64_bits_add(a, f64_bits_neg(b));
+}
+
+inline ulong f64_bits_mul(ulong a, ulong b) {
+    uint ea_raw = (uint)((a >> 52) & 0x7FFUL), eb_raw = (uint)((b >> 52) & 0x7FFUL);
+    ulong fa = a & 0xFFFFFFFFFFFFFUL, fb = b & 0xFFFFFFFFFFFFFUL;
+    ulong sr = ((a ^ b) >> 63) & 1UL;
+    if ((ea_raw == 0x7FFu && fa != 0UL) || (eb_raw == 0x7FFu && fb != 0UL)) return 0x7FF8000000000000UL;
+    bool az = ((a & 0x7FFFFFFFFFFFFFFFUL) == 0UL), bz = ((b & 0x7FFFFFFFFFFFFFFFUL) == 0UL);
+    if ((ea_raw == 0x7FFu && bz) || (eb_raw == 0x7FFu && az)) return 0x7FF8000000000000UL;
+    if (ea_raw == 0x7FFu || eb_raw == 0x7FFu) return (sr << 63) | 0x7FF0000000000000UL;
+    if (az || bz) return sr << 63;
+    ulong sa, sb, siga, sigb; int ea, eb;
+    f64_unpack_norm(a, &sa, &ea, &siga);
+    f64_unpack_norm(b, &sb, &eb, &sigb);
+    ulong ma = siga << 11;
+    ulong mb = sigb << 11;
+    ulong hi = mulhi(ma, mb);
+    ulong lo = ma * mb;
+    int exp = ea + eb;
+    ulong sig56, sticky;
+    if ((hi & (1UL << 63)) != 0UL) {
+        exp += 1;
+        sig56 = hi >> 8;
+        sticky = ((hi & 0xFFUL) != 0UL || lo != 0UL) ? 1UL : 0UL;
+    } else {
+        sig56 = hi >> 7;
+        sticky = ((hi & 0x7FUL) != 0UL || lo != 0UL) ? 1UL : 0UL;
+    }
+    return f64_pack_round(sr, exp, sig56, sticky);
+}
+
+inline ulong f64_bits_div(ulong a, ulong b) {
+    uint ea_raw = (uint)((a >> 52) & 0x7FFUL), eb_raw = (uint)((b >> 52) & 0x7FFUL);
+    ulong fa = a & 0xFFFFFFFFFFFFFUL, fb = b & 0xFFFFFFFFFFFFFUL;
+    ulong sr = ((a ^ b) >> 63) & 1UL;
+    if ((ea_raw == 0x7FFu && fa != 0UL) || (eb_raw == 0x7FFu && fb != 0UL)) return 0x7FF8000000000000UL;
+    bool az = ((a & 0x7FFFFFFFFFFFFFFFUL) == 0UL), bz = ((b & 0x7FFFFFFFFFFFFFFFUL) == 0UL);
+    if ((ea_raw == 0x7FFu && eb_raw == 0x7FFu) || (az && bz)) return 0x7FF8000000000000UL;
+    if (ea_raw == 0x7FFu || bz) return (sr << 63) | 0x7FF0000000000000UL;
+    if (az || eb_raw == 0x7FFu) return sr << 63;
+    ulong sa, sb, siga, sigb; int ea, eb;
+    f64_unpack_norm(a, &sa, &ea, &siga);
+    f64_unpack_norm(b, &sb, &eb, &sigb);
+    int exp = ea - eb;
+    if (siga < sigb) { siga <<= 1; exp--; }
+    ulong q = 0UL;
+    for (int i = 0; i < 56; i++) {
+        q <<= 1;
+        if (siga >= sigb) { siga -= sigb; q |= 1UL; }
+        siga <<= 1;
+    }
+    ulong sticky = (siga != 0UL) ? 1UL : 0UL;
+    return f64_pack_round(sr, exp, q, sticky);
+}
+
 // Truncate toward zero to signed 64-bit.
 inline long f64_bits_to_i64(ulong d) {
     ulong sign = (d >> 63) & 1UL;
