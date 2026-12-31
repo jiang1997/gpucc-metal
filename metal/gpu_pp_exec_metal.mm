@@ -466,6 +466,7 @@ static void run_gpu_preprocessor_impl(
                 [enc setBuffer:C.out_off.buf offset:0 atIndex:3];
                 [enc setBuffer:ts.src_buf offset:0 atIndex:4];
                 [enc setBytes:&total_chunks length:sizeof(total_chunks) atIndex:5];
+                [enc setBuffer:vfs.slab.buf offset:0 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(total_chunks, tpg), 1, 1)
                       threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
             }

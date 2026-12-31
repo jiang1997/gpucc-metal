@@ -35,19 +35,6 @@ inline bool vfs_is_ident_cont(unsigned char c) {
     return vfs_is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-inline void vfs_get_mtime(const struct stat& st, time_t& sec, long& nsec) {
-#if defined(__APPLE__)
-    sec = st.st_mtimespec.tv_sec;
-    nsec = st.st_mtimespec.tv_nsec;
-#elif defined(__linux__)
-    sec = st.st_mtim.tv_sec;
-    nsec = st.st_mtim.tv_nsec;
-#else
-    sec = st.st_mtime;
-    nsec = 0;
-#endif
-}
-
 // ============================================================
 // Small reusable thread pool (zero per-level spawn overhead)
 // ============================================================
@@ -307,8 +294,6 @@ static LoadedFile read_disk_file(const std::string& np, int32_t inc_dir_id) {
         struct stat st{};
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return lf; }
         size_t sz = (size_t)st.st_size;
-        time_t mt_sec0 = 0; long mt_nsec0 = 0;
-        vfs_get_mtime(st, mt_sec0, mt_nsec0);
         bytes.resize(sz + 2);
         rd = 0;
         while (rd < sz) {
@@ -316,15 +301,8 @@ static LoadedFile read_disk_file(const std::string& np, int32_t inc_dir_id) {
             if (n <= 0) break;
             rd += (size_t)n;
         }
-        struct stat st2{};
-        bool stable = true;
-        if (::fstat(fd, &st2) == 0) {
-            time_t mt_sec1 = 0; long mt_nsec1 = 0;
-            vfs_get_mtime(st2, mt_sec1, mt_nsec1);
-            if (mt_sec1 != mt_sec0 || mt_nsec1 != mt_nsec0 || (size_t)st2.st_size != sz) stable = false;
-        }
         ::close(fd);
-        if (stable || attempt == 1) break;
+        if (rd == sz || attempt == 1) break;
     }
     bytes.resize(rd + 2);
     bytes[rd] = '\n';
@@ -343,6 +321,7 @@ struct BuildState {
     std::string paths_buf;
     std::vector<VfsFileEntry> files;
     std::vector<std::string> file_data; // aligned with files: bytes including NUL
+    std::vector<std::vector<MetalVfsIncReq>> file_incs; // aligned with files: pre-scanned includes
     std::vector<int32_t> force_fids;
     uint64_t cur_data_off = 0;
     bool overflow = false;
@@ -358,7 +337,8 @@ static void finalize_vfs_to_slab(
     uint64_t cur_data_off,
     MetalVfs& out_vfs)
 {
-    out_vfs.release();
+    // Preserve out_vfs.slab capacity across builds; only reset metadata.
+    out_vfs.clear_views();
 
     auto reject = [&](const char* what) {
         fprintf(stderr, "metal-vfs: %s overflow; refusing to build VFS\n", what);
@@ -561,6 +541,7 @@ static int32_t make_file_entry(BuildState& st, LoadedFile& lf)
     int32_t id = (int32_t)st.files.size();
     st.files.push_back(e);
     st.file_data.push_back(std::move(lf.bytes));
+    st.file_incs.push_back(std::move(lf.incs));
     return id;
 }
 
@@ -830,12 +811,47 @@ std::vector<int32_t> HostVfsBuilder::build_and_upload(
         return commit_loaded(lf);
     };
 
+    // Normalize all root TU paths, read unique ones in parallel across the
+    // pool, then commit in exact tu_paths order to keep file_id assignment and
+    // data offsets 100% deterministic.
     std::vector<int32_t> root_ids;
     root_ids.reserve(tu_paths.size());
-    for (const auto& p : tu_paths) {
-        int32_t id = load_one(make_abs(p), -1);
-        root_ids.push_back(id);
-        if (id < 0) fprintf(stderr, "metal-vfs: cannot open input file: %s\n", p.c_str());
+    if (!tu_paths.empty()) {
+        std::vector<std::string> tu_np(tu_paths.size());
+        std::unordered_map<std::string, size_t> np_to_ui;
+        np_to_ui.reserve(tu_paths.size() * 2);
+        std::vector<std::string> unique_np;
+        unique_np.reserve(tu_paths.size());
+        std::vector<size_t> tu_uid(tu_paths.size());
+        for (size_t i = 0; i < tu_paths.size(); i++) {
+            tu_np[i] = norm_path(make_abs(tu_paths[i]));
+            auto it = np_to_ui.find(tu_np[i]);
+            if (it == np_to_ui.end()) {
+                size_t ui = unique_np.size();
+                np_to_ui.emplace(tu_np[i], ui);
+                unique_np.push_back(tu_np[i]);
+                tu_uid[i] = ui;
+            } else {
+                tu_uid[i] = it->second;
+            }
+        }
+        size_t n_unique = unique_np.size();
+        std::vector<LoadedFile> lfs(n_unique);
+        vfs_pool().parallel_for(n_unique, [&](size_t i) {
+            lfs[i] = read_disk_file(unique_np[i], -1);
+        });
+        const int32_t kUncommitted = -2;
+        std::vector<int32_t> uid_fid(n_unique, kUncommitted);
+        for (size_t i = 0; i < tu_paths.size(); i++) {
+            size_t ui = tu_uid[i];
+            int32_t id = uid_fid[ui];
+            if (id == kUncommitted) {
+                id = commit_loaded(lfs[ui]);
+                uid_fid[ui] = id;
+            }
+            root_ids.push_back(id);
+            if (id < 0) fprintf(stderr, "metal-vfs: cannot open input file: %s\n", tu_paths[i].c_str());
+        }
     }
 
     for (const auto& fi : force_includes) {
@@ -876,12 +892,8 @@ std::vector<int32_t> HostVfsBuilder::build_and_upload(
             int32_t fid = pending[di];
             const VfsFileEntry& fe = st.files[(size_t)fid];
             std::string cur_dir(st.paths_buf.c_str() + fe.dir_off, fe.dir_len);
-            // Include requests were stored alongside file_data order; re-scan
-            // the payload deterministically from file_data[fid].
-            const std::string& bytes = st.file_data[(size_t)fid];
-            uint32_t rd = fe.data_len - 1u;
-            std::vector<MetalVfsIncReq> rqs;
-            scan_file_includes(bytes.data(), rd, rqs);
+            // Reuse the include requests already scanned on the read worker.
+            const std::vector<MetalVfsIncReq>& rqs = st.file_incs[(size_t)fid];
             for (const auto& rq : rqs) {
                 if (!rq.is_quoted && !rq.is_next) {
                     auto cit = angle_inc_cache.find(rq.rel);

@@ -12,6 +12,8 @@ using namespace metal;
 // device scratch slice (no large thread-private arrays). Output is staged
 // into a global unified buffer via an atomic aligned bump, then gathered
 // into the compact preprocessed source stream with vectorized copies.
+// Unmodified chunks (no macros/comments/splices) bypass staging entirely and
+// are gathered directly from the VFS slab via a high-bit descriptor tag.
 
 inline bool pp2_out_ensure(thread PpExecState& st, uint extra) {
     if (st.out_used + extra > st.out_cap) {
@@ -29,13 +31,78 @@ inline void pp2_out_byte(thread PpExecState& st, uchar c) {
     }
 }
 
-inline void pp2_out_bytes(thread PpExecState& st, device const uchar* src, uint n) {
+// Copy n bytes from base[off..off+n) into st.out with vectorized 16B/4B
+// chunks when source/destination offsets are suitably aligned.
+inline void pp2_out_bytes(thread PpExecState& st, device const uchar* base, uint off, uint n) {
     if (st.out_used + n > st.out_cap) {
         st.overflow |= PP_EXEC_OVF_SCRATCH;
         return;
     }
-    for (uint i = 0; i < n; i++) st.out[st.out_used + i] = src[i];
+    device uchar* dst = st.out + st.out_used;
+    device const uchar* src = base + off;
+    if (n >= 16u && ((st.out_used | off) & 15u) == 0u) {
+        uint n16 = n >> 4u;
+        device const uint4* s16 = (device const uint4*)src;
+        device uint4* d16 = (device uint4*)dst;
+        for (uint k = 0; k < n16; k++) d16[k] = s16[k];
+        for (uint k = n16 << 4u; k < n; k++) dst[k] = src[k];
+    } else if (n >= 4u && ((st.out_used | off) & 3u) == 0u) {
+        uint n4 = n >> 2u;
+        device const uint* s4 = (device const uint*)src;
+        device uint* d4 = (device uint*)dst;
+        for (uint k = 0; k < n4; k++) d4[k] = s4[k];
+        for (uint k = n4 << 2u; k < n; k++) dst[k] = src[k];
+    } else {
+        for (uint k = 0; k < n; k++) dst[k] = src[k];
+    }
     st.out_used += n;
+}
+
+// Flush raw source bytes [run_start..p) into st.out and advance run_start.
+inline void pp2_flush_raw(thread PpExecState& st, device const uchar* slab,
+                          uint& run_start, uint p, bool& modified) {
+    if (p > run_start) {
+        pp2_out_bytes(st, slab, run_start, p - run_start);
+    }
+    modified = true;
+    run_start = p;
+}
+
+// Scan a string/character literal body starting at its opening quote `p`.
+// Handles escapes and `\\\n` line splices (flushing + removing the splice so
+// materialized output matches C99 phase 2).
+inline void pp2_scan_literal(thread PpExecState& st, device const uchar* slab, uint end,
+                             uint& p, uint& ln, uint& run_start, bool& modified, uchar quote) {
+    p++; // past opening quote
+    while (p < end) {
+        uint adv;
+        if (pp_splice_at(slab, p, end, adv)) {
+            pp2_flush_raw(st, slab, run_start, p, modified);
+            p += adv;
+            ln++;
+            run_start = p;
+            continue;
+        }
+        uchar ch = slab[p];
+        if (ch == quote) { p++; break; }
+        if (ch == '\n') { break; }
+        if (ch == '\\') {
+            p++;
+            if (p < end) {
+                uint adv2;
+                if (pp_splice_at(slab, p, end, adv2)) {
+                    pp2_flush_raw(st, slab, run_start, p, modified);
+                    p += adv2;
+                    ln++;
+                    run_start = p;
+                    continue;
+                }
+                p++;
+            }
+            continue;
+        }
+        p++;
+    }
 }
 
 kernel void k_pp_expand_chunks(
@@ -135,18 +202,219 @@ kernel void k_pp_expand_chunks(
         } else if ((c.flags & CHK_PRAGMA_RAW_M) != 0u) {
             pp2_out_byte(st, (uchar)'\n');
             uint n = c.src_len;
-            pp2_out_bytes(st, vfs_slab + c.src_off, n);
+            pp2_out_bytes(st, vfs_slab, c.src_off, n);
             if (n == 0u || vfs_slab[c.src_off + n - 1u] != '\n') {
                 pp2_out_byte(st, (uchar)'\n');
             }
         } else if ((c.flags & CHK_RAW_COPY_SAFE_M) != 0u) {
-            pp2_out_bytes(st, vfs_slab + c.src_off, c.src_len);
+            pp2_out_bytes(st, vfs_slab, c.src_off, c.src_len);
             pp2_out_byte(st, (uchar)'\n');
         } else {
             if (c.src_len > 0u) {
-                pp_push_src_frame(st, 0u, c.src_off, c.src_len, c.line_start,
-                                  (ushort)PP_HIDE_EMPTY_M);
-                pp_run_expander(st);
+                // ------------------------------------------------------------
+                // Register-resident raw fast scanner. Only macro/builtin hits
+                // and splices/comments/literal-splices touch st.out or the
+                // explicit-stack expander; plain C code advances p in
+                // registers with zero device frame/out traffic.
+                // ------------------------------------------------------------
+                uint p = c.src_off;
+                uint end = c.src_off + c.src_len;
+                uint ln = c.line_start;
+                uint run_start = p;
+                bool modified = false;
+                bool fatal = false;
+
+                while (p < end) {
+                    uchar ch = vfs_slab[p];
+                    if (ch == '\\') {
+                        uint adv;
+                        if (pp_splice_at(vfs_slab, p, end, adv)) {
+                            pp2_flush_raw(st, vfs_slab, run_start, p, modified);
+                            p += adv;
+                            ln++;
+                            run_start = p;
+                        } else {
+                            p++;
+                        }
+                        if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) { fatal = true; break; }
+                        continue;
+                    }
+                    if (ch == '/') {
+                        if (p + 1u < end) {
+                            uchar nx = vfs_slab[p + 1u];
+                            if (nx == '/' || nx == '*') {
+                                pp2_flush_raw(st, vfs_slab, run_start, p, modified);
+                                pp2_out_byte(st, (uchar)' ');
+                                if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) { fatal = true; break; }
+                                if (nx == '/') {
+                                    p += 2u;
+                                    while (p < end) {
+                                        uint adv;
+                                        if (pp_splice_at(vfs_slab, p, end, adv)) {
+                                            p += adv; ln++; continue;
+                                        }
+                                        if (vfs_slab[p] == '\n') break;
+                                        p++;
+                                    }
+                                    // Leave '\n' for the raw scanner.
+                                    run_start = p;
+                                } else {
+                                    p += 2u;
+                                    while (p < end) {
+                                        uint adv;
+                                        if (pp_splice_at(vfs_slab, p, end, adv)) {
+                                            p += adv; ln++; continue;
+                                        }
+                                        uchar c2 = vfs_slab[p];
+                                        if (c2 == '*' && p + 1u < end && vfs_slab[p + 1u] == '/') {
+                                            p += 2u; break;
+                                        }
+                                        if (c2 == '\n') ln++;
+                                        p++;
+                                    }
+                                    run_start = p;
+                                }
+                                continue;
+                            }
+                        }
+                        p++;
+                        continue;
+                    }
+                    if (ch == '\n') {
+                        ln++;
+                        p++;
+                        continue;
+                    }
+                    if (ch == '"' || ch == '\'') {
+                        pp2_scan_literal(st, vfs_slab, end, p, ln, run_start, modified, ch);
+                        if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) { fatal = true; break; }
+                        continue;
+                    }
+                    if (pp_is_ident_start(ch)) {
+                        uint id_start = p;
+                        ulong h = 14695981039346656037UL;
+                        while (p < end) {
+                            uchar cc = vfs_slab[p];
+                            if (!pp_is_ident_cont(cc)) break;
+                            h ^= (ulong)cc;
+                            h *= 1099511628211UL;
+                            p++;
+                        }
+                        if (h == 0UL) h = 1UL;
+                        uint id_len = p - id_start;
+
+                        // String/char literal prefix (L/u/U/u8) is not a macro.
+                        if (p < end && (vfs_slab[p] == '"' || vfs_slab[p] == '\'')) {
+                            uchar c0 = vfs_slab[id_start];
+                            bool pref = (id_len == 1u &&
+                                         (c0 == 'L' || c0 == 'u' || c0 == 'U')) ||
+                                        (id_len == 2u && c0 == 'u' &&
+                                         vfs_slab[id_start + 1u] == '8');
+                            if (pref) {
+                                pp2_scan_literal(st, vfs_slab, end, p, ln,
+                                                 run_start, modified, vfs_slab[p]);
+                                if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) {
+                                    fatal = true; break;
+                                }
+                                continue;
+                            }
+                        }
+
+                        // Possible splice inside/after identifier: use expander
+                        // for this token so materialization matches the lexer.
+                        bool force_expand = (p < end && vfs_slab[p] == '\\');
+                        if (!force_expand) {
+                            bool bloom_hit = pp_bloom_test_tu(st.bloom, h);
+                            bool maybe_bi = (id_len >= 8u &&
+                                             vfs_slab[id_start] == '_' &&
+                                             vfs_slab[id_start + 1u] == '_');
+                            if (!bloom_hit && !maybe_bi) continue;
+                            int def_id = bloom_hit
+                                ? pp_lookup_macro_by_name(st, vfs_slab + id_start, id_len, h)
+                                : -1;
+                            bool is_bi = maybe_bi &&
+                                pp_is_builtin_defined_name(vfs_slab + id_start, id_len);
+                            if (def_id < 0 && !is_bi) continue;
+                        }
+
+                        // Actual active macro / builtin (or splice) hit.
+                        pp2_flush_raw(st, vfs_slab, run_start, id_start, modified);
+                        run_start = id_start;
+                        if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) { fatal = true; break; }
+                        if (st.out_used > 0u) {
+                            uchar last = st.out[st.out_used - 1u];
+                            if (!pp_is_space(last)) {
+                                pp2_out_byte(st, (uchar)' ');
+                                if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) {
+                                    fatal = true; break;
+                                }
+                            }
+                        }
+                        pp_push_src_frame(st, 0u, id_start, end - id_start, ln,
+                                          (ushort)PP_HIDE_EMPTY_M);
+                        if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) { fatal = true; break; }
+
+                        uint steps = 0u;
+                        while (st.frame_sp > 0u) {
+                            if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u || st.err != 0u) {
+                                fatal = true; break;
+                            }
+                            if (steps > 0u && st.frame_sp == 1u &&
+                                st.frames[0].kind == (uchar)PF_SRC_M &&
+                                st.cap_depth == 0u && st.pend_valid == 0u &&
+                                st.inv_sp == 0u) {
+                                break;
+                            }
+                            uint idx = st.frame_sp - 1u;
+                            if (st.frames[idx].kind == (uchar)PF_CONT_M) {
+                                pp_handle_cont(st);
+                                steps++;
+                                continue;
+                            }
+                            PpTok t; ushort fh;
+                            if (!pp_pop_next_token(st, t, fh)) { steps++; continue; }
+                            pp_process_token(st, t, fh);
+                            steps++;
+                        }
+                        if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u || st.err != 0u) {
+                            fatal = true; break;
+                        }
+                        if (st.frame_sp == 0u) {
+                            p = end;
+                            run_start = end;
+                            break;
+                        }
+                        p = st.frames[0].pos;
+                        ln = st.frames[0].line;
+                        st.frame_sp = 0u;
+                        run_start = p;
+                        if (st.out_used > 0u && p < end && !pp_is_space(vfs_slab[p])) {
+                            pp2_out_byte(st, (uchar)' ');
+                            if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) {
+                                fatal = true; break;
+                            }
+                        }
+                        continue;
+                    }
+                    // Ordinary non-special byte: advance in register only.
+                    p++;
+                }
+
+                if (!fatal) {
+                    // Zero-stage direct-VFS fast path: whole normal chunk is
+                    // unmodified and newline-terminated -> no st.out, no stage
+                    // bump, gather reads straight from vfs_slab.
+                    if (!modified && st.out_used == 0u && run_start == c.src_off &&
+                        (c.src_off & 0x80000000u) == 0u &&
+                        vfs_slab[c.src_off + c.src_len - 1u] == (uchar)'\n') {
+                        d_out_len[cid] = c.src_len;
+                        d_stage_off[cid] = 0x80000000u | c.src_off;
+                        continue;
+                    }
+                    if (run_start < end) {
+                        pp2_out_bytes(st, vfs_slab, run_start, end - run_start);
+                    }
+                }
             }
         }
 
@@ -187,7 +455,7 @@ kernel void k_pp_expand_chunks(
 }
 
 // ============================================================
-// Coalesced gather: pack staged chunks into ts.src_buf
+// Coalesced gather: pack staged/direct-VFS chunks into ts.src_buf
 // ============================================================
 kernel void k_pp_gather_chunks(
     device const uchar* d_stage [[buffer(0)]],
@@ -196,6 +464,7 @@ kernel void k_pp_gather_chunks(
     device const uint* d_out_off [[buffer(3)]],
     device uchar* dst_src [[buffer(4)]],
     constant uint& total_chunks [[buffer(5)]],
+    device const uchar* vfs_slab [[buffer(6)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= total_chunks) return;
@@ -203,15 +472,17 @@ kernel void k_pp_gather_chunks(
     if (len == 0u) return;
     uint soff = d_stage_off[gid];
     uint doff = d_out_off[gid];
-    device const uchar* src = d_stage + soff;
+    bool direct_vfs = (soff & 0x80000000u) != 0u;
+    uint src_off = direct_vfs ? (soff & 0x7FFFFFFFu) : soff;
+    device const uchar* src = direct_vfs ? (vfs_slab + src_off) : (d_stage + src_off);
     device uchar* dst = dst_src + doff;
-    if (((soff | doff) & 15u) == 0u) {
+    if (((src_off | doff) & 15u) == 0u) {
         uint n16 = len >> 4u;
         device const uint4* s16 = (device const uint4*)src;
         device uint4* d16 = (device uint4*)dst;
         for (uint k = 0; k < n16; k++) d16[k] = s16[k];
         for (uint k = n16 << 4u; k < len; k++) dst[k] = src[k];
-    } else if (((soff | doff) & 3u) == 0u) {
+    } else if (((src_off | doff) & 3u) == 0u) {
         uint n4 = len >> 2u;
         device const uint* s4 = (device const uint*)src;
         device uint* d4 = (device uint*)dst;

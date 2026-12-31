@@ -66,15 +66,21 @@ GPU shader compilation excluded:
 
 | Batch | gpucc total wall | clang `-O0 -c` (sequential/TU) | Speedup |
 |-------|------------------|--------------------------------|---------|
-| 100 TUs (500 funcs, 33k tokens) | **18.6 ms** | ~870 ms | ~47x |
-| 500 TUs (2500 funcs, 165k tokens) | **31.2 ms** | ~4.30 s | ~138x |
+| 100 TUs (500 funcs, 33k tokens) | **14.1 ms** | ~902 ms | ~64x |
+| 500 TUs (2500 funcs, 165k tokens) | **25.3 ms** | ~4.30 s | ~170x |
 
-Selected stage timings (500 TUs): VFS 8.4 ms wall, frontend 11.2 ms GPU /
-15.0 ms wall, decl pass 0.78 ms GPU / 1.26 ms wall, function codegen
-2.15 ms GPU / 2.66 ms wall, ARM64 lowering 0.21 ms GPU, Mach-O emit 0.12 ms
-GPU, backend 1.42 ms wall. For 100 TUs: VFS 2.6 ms, frontend 6.4 ms GPU /
-10.3 ms wall, decl 1.28 ms GPU / 1.65 ms wall, function codegen 1.59 ms GPU /
-2.08 ms wall, lowering 0.31 ms GPU, Mach-O emit 0.19 ms GPU, backend 1.72 ms
+Pass 2 / VFS optimization pass (Apple M4): the register-resident raw scanner
+with direct-VFS zero-stage gather cuts `PP_Pass2` to ~16.0 ms (100 TUs) /
+~55.7 ms (500 TUs) on `make -C metal bench-p2b`, and parallel root TU loading,
+single-`fstat` reads, pre-scanned include reuse, cached Pass 0 buffers and
+reused VFS slab reduce host VFS build to ~0.75 ms / ~2.83 ms (100 / 500 TUs).
+
+Selected stage timings (500 TUs): VFS 4.2 ms wall, frontend 7.5 ms GPU /
+11.8 ms wall, decl pass 1.32 ms GPU / 1.90 ms wall, function codegen
+3.75 ms GPU / 4.38 ms wall, ARM64 lowering 0.34 ms GPU, Mach-O emit 0.20 ms
+GPU, backend 1.94 ms wall. For 100 TUs: VFS 1.1 ms, frontend 3.4 ms GPU /
+6.9 ms wall, decl 1.30 ms GPU / 1.70 ms wall, function codegen 1.59 ms GPU /
+2.01 ms wall, lowering 0.33 ms GPU, Mach-O emit 0.20 ms GPU, backend 1.84 ms
 wall. Sampled output objects from both batches linked and executed natively on
 the M4 with `PASS`.
 

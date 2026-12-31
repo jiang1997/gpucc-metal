@@ -133,6 +133,18 @@ struct MetalPpPass0 {
     MetalPpPass0& operator=(const MetalPpPass0&) = delete;
     ~MetalPpPass0() { release(); }
 
+    // Resets observable counts while keeping all MTLBuffers alive so the next
+    // run reuses the existing unified-memory allocations via ensure().
+    void reset_for_reuse() {
+        num_chunks = 0;
+        num_dirs = 0;
+        num_vmd_defs = 0;
+        num_vmd_params = 0;
+        vmd_text_len = 0;
+        num_predef_defs = 0;
+        predef_def_start = 0;
+    }
+
     void release() {
         dirs.release();
         file_idx.release();

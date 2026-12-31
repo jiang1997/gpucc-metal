@@ -25,7 +25,14 @@
 static std::string gpucc_real_abs(const std::string& p) {
     char buf[PATH_MAX];
     if (realpath(p.c_str(), buf)) return std::string(buf);
-    return HostVfsBuilder::make_abs(p);
+    return HostVfsBuilder::norm_path(HostVfsBuilder::make_abs(p));
+}
+
+// Input TUs that are already absolute only need lexical normalization; avoid
+// a realpath() syscall per TU on the hot path.
+static std::string gpucc_input_abs(const std::string& p) {
+    if (!p.empty() && p[0] == '/') return HostVfsBuilder::norm_path(p);
+    return gpucc_real_abs(p);
 }
 
 static uint32_t gpucc_max_u32(uint32_t a, uint32_t b) { return (a > b) ? a : b; }
@@ -37,6 +44,7 @@ static uint32_t gpucc_max_u32(uint32_t a, uint32_t b) { return (a > b) ? a : b; 
 // gpucc_compile_metal call (zero per-call MTLBuffer alloc/dealloc churn).
 struct GpuCompilerWorkspace {
     MetalTokenStreamSoA ts;
+    MetalVfs vfs;
     MetalBuffer d_tus;
     MetalDeclOutput decl;
     MetalFuncCodegenOutput cgout;
@@ -91,7 +99,7 @@ bool gpucc_compile_metal(
     // ---------------- Stage 1: Host VFS ----------------
     auto t_vfs0 = std::chrono::high_resolution_clock::now();
     std::vector<std::string> abs_tus, abs_incs;
-    for (const auto& p : opts.input_files) abs_tus.push_back(gpucc_real_abs(p));
+    for (const auto& p : opts.input_files) abs_tus.push_back(gpucc_input_abs(p));
     auto add_inc = [&](const std::string& p) {
         std::string a = gpucc_real_abs(p);
         for (const auto& e : abs_incs) if (e == a) return;
@@ -101,7 +109,7 @@ bool gpucc_compile_metal(
     add_inc(std::string(METAL_SRC_DIR) + "/include_darwin");
     add_inc(std::string(GPUCC_REPO_DIR) + "/include");
 
-    MetalVfs vfs;
+    MetalVfs& vfs = ws.vfs;
     std::vector<int32_t> roots;
     try {
         HostVfsBuilder vb;

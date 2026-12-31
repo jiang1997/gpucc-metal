@@ -66,6 +66,7 @@ void run_gpu_pp_pass0_metal(
 {
     out_gpu_ms = 0.0;
     out_wall_ms = 0.0;
+    out.reset_for_reuse();
 
     std::lock_guard<std::mutex> lk(metal_global_mutex());
     @autoreleasepool {

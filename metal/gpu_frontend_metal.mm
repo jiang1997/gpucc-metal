@@ -5,6 +5,20 @@
 #include "gpu_struct_index_metal.h"
 
 #include <chrono>
+#include <mutex>
+
+// Cached reusable Pass 0 output so repeated frontend runs reuse MTLBuffers
+// (zero per-call buffer alloc/dealloc churn). The lock covers pass 0 and the
+// preprocessor that consumes its buffers.
+static std::mutex& frontend_pass0_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static MetalPpPass0& frontend_cached_pass0() {
+    static MetalPpPass0 p;
+    return p;
+}
 
 void gpu_run_frontend_metal(
     const MetalVfs& vfs,
@@ -17,8 +31,10 @@ void gpu_run_frontend_metal(
     prof.total_tus = num_tus;
     auto t_wall0 = std::chrono::high_resolution_clock::now();
 
+    std::lock_guard<std::mutex> pass0_lk(frontend_pass0_mutex());
+    MetalPpPass0& pass0 = frontend_cached_pass0();
+
     // Pass 0: VFS directive predecode / macro pool / if-links.
-    MetalPpPass0 pass0;
     double p0_gpu = 0.0, p0_wall = 0.0;
     run_gpu_pp_pass0_metal(vfs, pass0, p0_gpu, p0_wall);
     prof.pp_pass0_ms = p0_gpu;
