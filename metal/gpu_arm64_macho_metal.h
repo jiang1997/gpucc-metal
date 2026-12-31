@@ -42,7 +42,19 @@ struct GpuArm64Builder {
     uint32_t tu_const_start = 0;
     uint32_t tu_data_start = 0;
     uint32_t tu_drel_start = 0;
+    uint8_t  tu_const_align_p2 = 0;
+    uint8_t  tu_data_align_p2 = 0;
+    uint8_t  tu_bss_align_p2 = 0;
     bool tu_open = false;
+
+    static uint8_t align_to_p2(uint32_t a) {
+        if (a <= 1u) return 0;
+        uint8_t p = 0;
+        uint32_t v = 1u;
+        while (v < a && p < 31u) { v <<= 1; p++; }
+        if (p > 12u) p = 12u; // host-validated max 4096-byte section align
+        return p;
+    }
 
     void begin_tu() {
         tu_open = true;
@@ -51,6 +63,15 @@ struct GpuArm64Builder {
         tu_const_start = (uint32_t)in.const_blob.size();
         tu_data_start = (uint32_t)in.data_blob.size();
         tu_drel_start = (uint32_t)in.data_relocs.size();
+        tu_const_align_p2 = 0;
+        tu_data_align_p2 = 0;
+        tu_bss_align_p2 = 0;
+    }
+
+    void set_section_aligns(uint32_t const_al, uint32_t data_al, uint32_t bss_al) {
+        tu_const_align_p2 = align_to_p2(const_al);
+        tu_data_align_p2 = align_to_p2(data_al);
+        tu_bss_align_p2 = align_to_p2(bss_al);
     }
 
     uint32_t cur_tu_id() const { return (uint32_t)in.tus.size(); }
@@ -69,7 +90,7 @@ struct GpuArm64Builder {
         s.section = section;
         s.linkage = linkage;
         s.add_underscore = underscore ? 1 : 0;
-        s._pad = 0;
+        s.is_weak = 0;
         in.syms.push_back(s);
         return (uint32_t)in.syms.size() - 1;
     }
@@ -150,6 +171,10 @@ struct GpuArm64Builder {
         t.bss_size = bss_size;
         t.data_reloc_start = tu_drel_start;
         t.data_reloc_count = (uint32_t)in.data_relocs.size() - tu_drel_start;
+        t.const_align_p2 = tu_const_align_p2;
+        t.data_align_p2 = tu_data_align_p2;
+        t.bss_align_p2 = tu_bss_align_p2;
+        t._pad = 0;
         in.tus.push_back(t);
         tu_open = false;
         return (uint32_t)in.tus.size() - 1;

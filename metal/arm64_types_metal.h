@@ -228,7 +228,7 @@ struct ObjSymInput {
     uint8_t  section;        // ObjSection
     uint8_t  linkage;        // ObjLinkage
     uint8_t  add_underscore; // 1 => prepend '_' (Darwin C symbol)
-    uint8_t  _pad;
+    uint8_t  is_weak;        // 1 => weak symbol (Mach-O N_WEAK_DEF)
 };
 static_assert(sizeof(ObjSymInput) == 20, "ObjSymInput layout");
 
@@ -264,8 +264,12 @@ struct ObjTuInput {
     uint32_t bss_size;
     uint32_t data_reloc_start;
     uint32_t data_reloc_count;
+    uint8_t  const_align_p2; // power-of-two log2 alignment (0 => default 8B)
+    uint8_t  data_align_p2;
+    uint8_t  bss_align_p2;
+    uint8_t  _pad;
 };
-static_assert(sizeof(ObjTuInput) == 44, "ObjTuInput layout");
+static_assert(sizeof(ObjTuInput) == 48, "ObjTuInput layout");
 
 // Code relocation produced by lowering (code_byte_off is relative to function start).
 struct ObjCodeReloc {

@@ -10,6 +10,15 @@ using namespace metal;
 inline uint macho_align8(uint v) { return (v + 7u) & ~7u; }
 inline uint macho_align4(uint v) { return (v + 3u) & ~3u; }
 inline ulong macho_align8_u64(ulong v) { return (v + 7UL) & ~7UL; }
+inline ulong macho_align_u64(ulong v, ulong a) {
+    if (a <= 1UL) return v;
+    return (v + (a - 1UL)) & ~(a - 1UL);
+}
+inline uint macho_sec_p2(uchar p2) {
+    if (p2 < 3u) return 3u;
+    if (p2 > 12u) return 12u;
+    return (uint)p2;
+}
 
 inline void macho_layout_err(device atomic_uint* err_flags, uint bit) {
     atomic_fetch_or_explicit(&err_flags[0], bit, memory_order_relaxed);
@@ -71,6 +80,15 @@ kernel void k_macho_layout_tus(
     ObjTuInput tu = tus[gid];
     MachoTuLayout L;
     L._pad = 0u;
+    uint const_p2 = macho_sec_p2(tu.const_align_p2);
+    uint data_p2 = macho_sec_p2(tu.data_align_p2);
+    uint bss_p2 = macho_sec_p2(tu.bss_align_p2);
+    ulong const_al = 1UL << const_p2;
+    ulong data_al = 1UL << data_p2;
+    ulong bss_al = 1UL << bss_p2;
+    ulong max_al = (const_al > data_al) ? const_al : data_al;
+    if (bss_al > max_al) max_al = bss_al;
+    if (max_al < 8UL) max_al = 8UL;
 
     // ---- __text: concatenate TU functions in order ----
     ulong text_size64 = 0UL;
@@ -122,7 +140,7 @@ kernel void k_macho_layout_tus(
         L.text_vm = 0u;
     }
     if (const_sect != 0u) {
-        ulong vm = macho_align8_u64(cursor);
+        ulong vm = macho_align_u64(cursor, const_al);
         if (vm > U32MAX) macho_layout_err(err_flags, 1u);
         L.const_vm = (uint)vm;
         cursor = vm + (ulong)L.const_size;
@@ -130,7 +148,7 @@ kernel void k_macho_layout_tus(
         L.const_vm = 0u;
     }
     if (data_sect != 0u) {
-        ulong vm = macho_align8_u64(cursor);
+        ulong vm = macho_align_u64(cursor, data_al);
         if (vm > U32MAX) macho_layout_err(err_flags, 1u);
         L.data_vm = (uint)vm;
         cursor = vm + (ulong)L.data_size;
@@ -138,14 +156,14 @@ kernel void k_macho_layout_tus(
         L.data_vm = 0u;
     }
     if (bss_sect != 0u) {
-        ulong vm = macho_align8_u64(cursor);
+        ulong vm = macho_align_u64(cursor, bss_al);
         if (vm > U32MAX) macho_layout_err(err_flags, 1u);
         L.bss_vm = (uint)vm;
         cursor = vm + (ulong)L.bss_size;
     } else {
         L.bss_vm = 0u;
     }
-    ulong vmsize64 = macho_align8_u64(cursor);
+    ulong vmsize64 = macho_align_u64(cursor, max_al);
     if (vmsize64 > U32MAX) macho_layout_err(err_flags, 1u);
     L.vmsize = (uint)vmsize64;
 
@@ -155,18 +173,20 @@ kernel void k_macho_layout_tus(
     if (text_sect != 0u) {
         if (fc > U32MAX) macho_layout_err(err_flags, 1u);
         L.text_file_off = (uint)fc;
-        fc = macho_align8_u64(fc + text_size64);
+        fc = fc + text_size64;
     } else {
         L.text_file_off = 0u;
     }
     if (const_sect != 0u) {
+        fc = macho_align_u64(fc, const_al);
         if (fc > U32MAX) macho_layout_err(err_flags, 1u);
         L.const_file_off = (uint)fc;
-        fc = macho_align8_u64(fc + (ulong)L.const_size);
+        fc = fc + (ulong)L.const_size;
     } else {
         L.const_file_off = 0u;
     }
     if (data_sect != 0u) {
+        fc = macho_align_u64(fc, data_al);
         if (fc > U32MAX) macho_layout_err(err_flags, 1u);
         L.data_file_off = (uint)fc;
         fc = fc + (ulong)L.data_size;
@@ -329,7 +349,7 @@ kernel void k_macho_emit_tus(
     macho_w32(obj, 12u, 1u);               // filetype = MH_OBJECT
     macho_w32(obj, 16u, 4u);               // ncmds
     macho_w32(obj, 20u, sizeofcmds);
-    macho_w32(obj, 24u, 0u);               // flags
+    macho_w32(obj, 24u, 0x2000u);          // flags: MH_SUBSECTIONS_VIA_SYMBOLS (weak coalescing)
     macho_w32(obj, 28u, 0u);               // reserved
 
     // ---- LC_SEGMENT_64 ----
@@ -358,6 +378,9 @@ kernel void k_macho_emit_tus(
     macho_w32(obj, seg_off + 68u, 0u);
 
     // ---- section_64 headers ----
+    uint const_p2 = macho_sec_p2(tu.const_align_p2);
+    uint data_p2 = macho_sec_p2(tu.data_align_p2);
+    uint bss_p2 = macho_sec_p2(tu.bss_align_p2);
     uint sec_off = seg_off + 72u;
     if (L.text_sect != 0u) {
         macho_write_section(obj, sec_off + (L.text_sect - 1u) * 80u, 0u,
@@ -366,17 +389,17 @@ kernel void k_macho_emit_tus(
     }
     if (L.const_sect != 0u) {
         macho_write_section(obj, sec_off + (L.const_sect - 1u) * 80u, 1u,
-                            (ulong)L.const_vm, (ulong)L.const_size, L.const_file_off, 3u,
+                            (ulong)L.const_vm, (ulong)L.const_size, L.const_file_off, const_p2,
                             0u, 0u, 0u);
     }
     if (L.data_sect != 0u) {
         macho_write_section(obj, sec_off + (L.data_sect - 1u) * 80u, 2u,
-                            (ulong)L.data_vm, (ulong)L.data_size, L.data_file_off, 3u,
+                            (ulong)L.data_vm, (ulong)L.data_size, L.data_file_off, data_p2,
                             L.data_reloff, L.data_nreloc, 0u);
     }
     if (L.bss_sect != 0u) {
         macho_write_section(obj, sec_off + (L.bss_sect - 1u) * 80u, 3u,
-                            (ulong)L.bss_vm, (ulong)L.bss_size, 0u, 3u,
+                            (ulong)L.bss_vm, (ulong)L.bss_size, 0u, bss_p2,
                             0u, 0u, 0x1u);
     }
 
@@ -539,7 +562,7 @@ kernel void k_macho_emit_tus(
             macho_w32(obj, noff, strx);
             obj[noff + 4u] = ntype;
             obj[noff + 5u] = nsect;
-            macho_w16(obj, noff + 6u, 0u);
+            macho_w16(obj, noff + 6u, (sy.is_weak != 0u) ? 0x0080u : 0u);
             macho_w64(obj, noff + 8u, nval);
             nidx++;
         }
@@ -548,17 +571,13 @@ kernel void k_macho_emit_tus(
     uint z = hdr_end;
     if (L.text_sect != 0u) {
         z = L.text_file_off + L.text_size;
-        uint z2 = macho_align8(z);
-        macho_zero_range(obj, z, z2);
-        z = z2;
     }
     if (L.const_sect != 0u) {
+        macho_zero_range(obj, z, L.const_file_off);
         z = L.const_file_off + L.const_size;
-        uint z2 = macho_align8(z);
-        macho_zero_range(obj, z, z2);
-        z = z2;
     }
     if (L.data_sect != 0u) {
+        macho_zero_range(obj, z, L.data_file_off);
         z = L.data_file_off + L.data_size;
     }
     {

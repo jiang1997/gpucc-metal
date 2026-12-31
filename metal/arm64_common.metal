@@ -205,7 +205,7 @@ struct ObjSymInput {
     uchar section;
     uchar linkage;
     uchar add_underscore;
-    uchar _pad;
+    uchar is_weak;
 };
 static_assert(sizeof(ObjSymInput) == 20, "ObjSymInput layout mismatch");
 
@@ -238,8 +238,12 @@ struct ObjTuInput {
     uint bss_size;
     uint data_reloc_start;
     uint data_reloc_count;
+    uchar const_align_p2;
+    uchar data_align_p2;
+    uchar bss_align_p2;
+    uchar _pad;
 };
-static_assert(sizeof(ObjTuInput) == 44, "ObjTuInput layout mismatch");
+static_assert(sizeof(ObjTuInput) == 48, "ObjTuInput layout mismatch");
 
 struct ObjCodeReloc {
     uint func_idx;

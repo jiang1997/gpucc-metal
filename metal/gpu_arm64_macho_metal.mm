@@ -120,6 +120,8 @@ static bool a64v_validate_input(const GpuArm64Input& in, std::string& err) {
         if ((uint64_t)tu.data_off + tu.data_len > num_data)
             return fail("TU data slice out of bounds");
         if (drel_end > num_drel) return fail("TU data reloc slice out of bounds");
+        if (tu.const_align_p2 > 12u || tu.data_align_p2 > 12u || tu.bss_align_p2 > 12u)
+            return fail("TU section alignment exceeds 4096 bytes");
 
         for (uint64_t s = tu.sym_start; s < sym_end; s++) {
             if (cov_sym[(size_t)s]) return fail("overlapping TU symbol ownership");
