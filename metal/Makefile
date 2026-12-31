@@ -14,14 +14,25 @@ P2A_OBJS := build/metal_primitives.o \
             build/gpu_pp_pass0_metal.o \
             build/test_metal_phase2a.o
 
+P2B_OBJS := build/metal_primitives.o \
+            build/host_vfs_metal.o \
+            build/gpu_pp_pass0_metal.o \
+            build/gpu_pp_exec_metal.o \
+            build/gpu_lexer_metal.o \
+            build/gpu_struct_index_metal.o \
+            build/gpu_frontend_metal.o \
+            build/test_metal_phase2b.o
+
 HEADERS := common_metal.h metal_primitives.h gpu_lexer_metal.h \
            gpu_struct_index_metal.h cpu_ref_lexer_idx.hpp \
            vfs_metal.h pp_types_metal.h gpu_pp_pass0_metal.h \
-           cpu_ref_pp_pass0.hpp
+           cpu_ref_pp_pass0.hpp \
+           pp_exec_types.h gpu_pp_exec_metal.h gpu_frontend_metal.h
 SHADERS := metal_common.metal metal_primitives.metal gpu_lexer.metal \
-           gpu_struct_index.metal pp_common.metal gpu_pp_pass0.metal
+           gpu_struct_index.metal pp_common.metal gpu_pp_pass0.metal \
+           pp_exec_common.metal gpu_pp_pass1.metal gpu_pp_pass2.metal
 
-all: build/test_metal_phase1 build/test_metal_phase2a
+all: build/test_metal_phase1 build/test_metal_phase2a build/test_metal_phase2b
 
 build:
 	mkdir -p build
@@ -35,12 +46,19 @@ build/test_metal_phase1: $(P1_OBJS)
 build/test_metal_phase2a: $(P2A_OBJS)
 	$(CC) -ObjC++ -std=c++17 -O3 -Wall -Wextra $(P2A_OBJS) $(FRAMEWORKS) -o $@
 
-test: build/test_metal_phase1 build/test_metal_phase2a
+build/test_metal_phase2b: $(P2B_OBJS)
+	$(CC) -ObjC++ -std=c++17 -O3 -Wall -Wextra $(P2B_OBJS) $(FRAMEWORKS) -o $@
+
+test: build/test_metal_phase1 build/test_metal_phase2a build/test_metal_phase2b
 	./build/test_metal_phase1
 	./build/test_metal_phase2a
+	./build/test_metal_phase2b
 
 test-p2a: build/test_metal_phase2a
 	./build/test_metal_phase2a
+
+test-p2b: build/test_metal_phase2b
+	./build/test_metal_phase2b
 
 bench: build/test_metal_phase1
 	./build/test_metal_phase1 --bench
@@ -48,7 +66,10 @@ bench: build/test_metal_phase1
 bench-p2a: build/test_metal_phase2a
 	./build/test_metal_phase2a --bench
 
+bench-p2b: build/test_metal_phase2b
+	./build/test_metal_phase2b --bench
+
 clean:
 	rm -rf build
 
-.PHONY: all test test-p2a bench bench-p2a clean
+.PHONY: all test test-p2a test-p2b bench bench-p2a bench-p2b clean
