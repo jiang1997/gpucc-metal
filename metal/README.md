@@ -162,4 +162,5 @@ suites or byte-for-byte Clang output diffs:
 | `lz4/lz4` v1.12.0 (lib + CLI) | 12 | 141,270 | 695 | 286,658 | 1.41 MB | Full native `lz4` CLI (`-1`/`-9`/`-d`/`-t`/`-b1`/`-b9`) + LZ4/HC/Frame/XXH32/64 exact Clang diff |
 | `mity/md4c` 0.5.2 (lib + `md2html`) | 5 | 100,736 | 175 | 188,166 | 958 KB | **804/804** official CommonMark 0.31 + GFM + regression spec tests + exact HTML diff |
 | `nothings/stb` (`stb_image` + `write`) | 1 | 68,536 | 265 | 190,239 | 833 KB | Lossless PNG/BMP/TGA roundtrip + JPEG q95 decode/encode (MAD=2.98) |
+| **`sqlite/sqlite` 3.55.0** (276K-line amalgamation) | 1 | 654,741 | 2,618 | 1,640,437 | 6.8 MB | In-memory + persistent disk DB (B-tree indexes, txn/rollback/savepoint, JOINs, recursive CTE, window fns, JSON1, triggers, `PRAGMA integrity_check = ok`, verified by macOS `/usr/bin/sqlite3` & exact Clang diff; 5.57 s warm GPU wall, 828 ms codegen, 34.3 ms lowering, 142.7 ms Mach-O emit) |
 

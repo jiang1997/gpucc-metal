@@ -136,9 +136,9 @@ struct DeclScratch {
     ExprOp ex_ops[64];
     InitFrame iframes[32];
     ParserCtx ctxs[16];
-    FieldRec pending_fields[16][64];
-    ushort pending_field_align[16][64];
-    uint field_count_cur;
+    FieldRec pending_fields[1024];
+    ushort pending_field_align[1024];
+    uint pending_field_top;
 };
 
 
@@ -1891,7 +1891,7 @@ inline ulong decl_align_up64(ulong v, ulong a) {
     return (rem == 0UL) ? v : (v + (a - rem));
 }
 
-inline void decl_finalize_struct(device DeclEnv* E, uint slot, uint fields_count,
+inline void decl_finalize_struct(device DeclEnv* E, uint pf_start, uint fields_count,
                                  uint type_id, uint is_union, uint packed, uint manual_align) {
     device TypeRec* types = E->types;
     device FieldRec* fields = E->fields;
@@ -1901,9 +1901,9 @@ inline void decl_finalize_struct(device DeclEnv* E, uint slot, uint fields_count
     uint avail = (fields_start < sl->field_cap) ? (sl->field_cap - fields_start) : 0u;
     uint ncopy = fields_count;
     if (ncopy > avail) { sl->overflow_flags |= DECL_OVF_FIELDS; ncopy = avail; }
-    if (ncopy > 64u) ncopy = 64u;
+    if (pf_start + ncopy > 1024u) { sl->overflow_flags |= DECL_OVF_FIELDS; ncopy = (pf_start < 1024u) ? (1024u - pf_start) : 0u; }
     for (uint ci = 0u; ci < ncopy; ci++) {
-        fields[fields_start + ci] = S->pending_fields[slot][ci];
+        fields[fields_start + ci] = S->pending_fields[pf_start + ci];
     }
     sl->num_fields = fields_start + ncopy;
     fields_count = ncopy;
@@ -1917,7 +1917,7 @@ inline void decl_finalize_struct(device DeclEnv* E, uint slot, uint fields_count
             FieldRec f = fields[fi];
             TypeRec ft = (f.type_id < sl->num_types) ? types[f.type_id] : types[TID_I32];
             uint natA = (ft.align != 0u) ? (uint)ft.align : 1u;
-            uint expA = (uint)S->pending_field_align[slot][i];
+            uint expA = (uint)S->pending_field_align[pf_start + i];
             uint fpacked = (((f._pad & 1u) != 0u) ? 1u : 0u);
             f.offset = 0u;
             f.bit_offset = 0u;
@@ -1966,7 +1966,7 @@ inline void decl_finalize_struct(device DeclEnv* E, uint slot, uint fields_count
             FieldRec f = fields[fi];
             TypeRec ft = (f.type_id < sl->num_types) ? types[f.type_id] : types[TID_I32];
             uint natA = (ft.align != 0u) ? (uint)ft.align : 1u;
-            uint expA = (uint)S->pending_field_align[slot][i];
+            uint expA = (uint)S->pending_field_align[pf_start + i];
             uint fpacked = (((f._pad & 1u) != 0u) ? 1u : 0u);
             bool zero_width_bf = (f.bit_width == 0u && f.name_len == 0u && f.is_anon == 0u);
             bool nonzero_bf = (f.bit_width != 0u);
@@ -3059,7 +3059,7 @@ inline void decl_add_field(device DeclEnv* E, device ParserCtx* C, uint tid,
                            uint bit_width, uint is_anon, uint align_override,
                            uint field_packed) {
     device DeclScratch* S = E->sc;
-    if (C->fields_count >= 64u) {
+    if (S->pending_field_top >= 1024u) {
         E->sl->overflow_flags |= DECL_OVF_FIELDS;
         return;
     }
@@ -3073,8 +3073,9 @@ inline void decl_add_field(device DeclEnv* E, device ParserCtx* C, uint tid,
     f.bit_width = (uchar)bit_width;
     f.is_anon = (uchar)is_anon;
     f._pad = (uchar)(field_packed ? 1u : 0u);
-    S->pending_fields[C->slot][C->fields_count] = f;
-    S->pending_field_align[C->slot][C->fields_count] = (ushort)align_override;
+    uint idx = S->pending_field_top++;
+    S->pending_fields[idx] = f;
+    S->pending_field_align[idx] = (ushort)align_override;
     C->fields_count = C->fields_count + 1u;
 }
 
@@ -3157,7 +3158,7 @@ kernel void k_decl_pass_metal(
     // We only need to zero the counts/small state; avoid clearing large arrays.
     S->task_head = 0u; S->task_tail = 0u;
     S->nchunks = 0u;
-    S->field_count_cur = 0u;
+    S->pending_field_top = 0u;
     device DeclEnv* E = &S->env;
     E->src = src;
     E->tok_kind = tok_kind;
@@ -3201,6 +3202,7 @@ kernel void k_decl_pass_metal(
     sl->data_max_align = 8u;
     sl->bss_max_align = 8u;
 
+    S->pending_field_top = 0u;
     // Parser context stack
     int ctx_sp = 1;
     {
@@ -3216,7 +3218,7 @@ kernel void k_decl_pass_metal(
 
     uint guard = 0u;
     bool enter_loop = true;
-    while (enter_loop && guard < 500000u) {
+    while (enter_loop && guard < 4000000u) {
         guard++;
         if (ctx_sp <= 0) break;
         device ParserCtx* C = &S->ctxs[ctx_sp - 1];
@@ -3230,10 +3232,11 @@ kernel void k_decl_pass_metal(
             at.aligned = C->pending_aligned;
             decl_parse_attributes(E, &pos, &at);
             uint tid = C->type_id;
-            uint fslot = C->slot;
+            uint pf_start = C->slot;
             uint fcnt = C->fields_count;
-            decl_finalize_struct(E, fslot, fcnt, tid,
+            decl_finalize_struct(E, pf_start, fcnt, tid,
                                  C->is_union, at.packed, at.aligned);
+            S->pending_field_top = pf_start;
             ctx_sp--;
             if (ctx_sp > 0 && ctx_sp <= 16) {
                 device ParserCtx* P = &S->ctxs[ctx_sp - 1];
@@ -3513,7 +3516,7 @@ kernel void k_decl_pass_metal(
                         N.spec_flags = 0u; N.base_tid = 0xFFFFFFFFu;
                         N.pending_packed = sat.packed;
                         N.pending_aligned = sat.aligned;
-                        N.slot = (uint)ctx_sp;
+                        N.slot = S->pending_field_top;
                         S->ctxs[ctx_sp] = N;
                         ctx_sp++;
                         pushed_ctx = true;
@@ -3656,6 +3659,7 @@ kernel void k_decl_pass_metal(
                                        at.aligned, at.packed);
                     }
                 }
+                decl_drain_tasks(E);
                 C->pos = pos;
                 if (pos < E->tok_end && dtk(E, pos) == (uchar)TK_COMMA) {
                     C->pos = pos + 1u;

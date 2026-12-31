@@ -20,6 +20,7 @@ typedef struct __sFILE FILE;
 #define _IOLBF 1
 #define _IONBF 2
 #define BUFSIZ 1024
+#define FILENAME_MAX 1024
 #define L_tmpnam 1024
 typedef long long fpos_t;
 

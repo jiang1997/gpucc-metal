@@ -110,12 +110,12 @@ bool run_gpu_func_codegen_metal(
             uint32_t ro_cap = 512u + ntok * 4u + body_bytes;
             uint32_t static_cap = 8u + ntok / 16u;
             uint32_t sinit_cap = 256u + ntok * 4u + body_bytes / 2u;
-            uint32_t srel_cap = 64u + ntok / 8u;
+            uint32_t srel_cap = 64u + ntok / 2u;
             uint32_t ltype_cap = 48u + ntok / 2u;
-            uint32_t lfield_cap = 32u;
-            uint32_t lparam_cap = 64u;
-            uint32_t rosym_cap = 8u + ntok / 8u;
-            uint32_t extsym_cap = 8u;
+            uint32_t lfield_cap = 64u + ntok / 8u;
+            uint32_t lparam_cap = 128u + ntok / 4u;
+            uint32_t rosym_cap = 16u + ntok / 2u;
+            uint32_t extsym_cap = 16u;
 
             s.op_base = (uint32_t)op_total;         s.op_cap = op_cap;
             s.ro_base = (uint32_t)ro_total;         s.ro_cap = ro_cap;
@@ -245,8 +245,11 @@ bool run_gpu_func_codegen_metal(
         if (out_gpu_ms) *out_gpu_ms = gpu_ms;
     }
 
-    // Validate per-job outputs + report first error.
+    // Validate per-job outputs + report first error (and optional verbose summary).
     const CgJobSlice* hs = out.jobs();
+    bool verbose_err = (getenv("GPUCC_VERBOSE_ERRORS") != nullptr);
+    uint32_t fail_count = 0u;
+    std::string first_err;
     for (uint32_t i = 0u; i < num_jobs; i++) {
         const CgJobSlice& s = hs[i];
         if (s.error_code != 0 || s.overflow_flags != 0u ||
@@ -254,8 +257,9 @@ bool run_gpu_func_codegen_metal(
             s.num_static_vars > s.static_cap || s.sinit_size > s.sinit_cap ||
             s.num_srelocs > s.srel_cap || s.num_ro_syms > s.rosym_cap ||
             s.num_ext_syms > s.extsym_cap) {
+            fail_count++;
             char buf[512];
-            char tokbuf[80];
+            char tokbuf[160];
             tokbuf[0] = '\0';
             if (s.error_tok < ts.total_tokens) {
                 uint32_t toff = ts.d_off[s.error_tok];
@@ -266,11 +270,36 @@ bool run_gpu_func_codegen_metal(
                     tokbuf[tlen] = '\0';
                 }
             }
+            std::string ctx;
+            if (verbose_err && s.error_tok < ts.total_tokens) {
+                uint32_t lo = (s.error_tok >= 4u) ? (s.error_tok - 4u) : 0u;
+                uint32_t hi = (s.error_tok + 5u < ts.total_tokens) ? (s.error_tok + 5u) : ts.total_tokens;
+                for (uint32_t ti = lo; ti < hi; ti++) {
+                    if (ti == s.error_tok) ctx += " >>>";
+                    uint32_t to = ts.d_off[ti], tl = ts.d_len[ti];
+                    if (tl > 32u) tl = 32u;
+                    if (to + tl <= ts.src_size) ctx.append((const char*)(ts.d_src + to), tl);
+                    if (ti == s.error_tok) ctx += "<<< ";
+                    else ctx += " ";
+                }
+            }
             snprintf(buf, sizeof(buf),
                      "codegen TU %u job %u failed: error_code=%d error_tok=%u overflow=0x%x tok='%s'",
                      s.tu_id, s.job_idx_in_tu, s.error_code, s.error_tok, s.overflow_flags, tokbuf);
-            return fail(buf);
+            if (first_err.empty()) first_err = buf;
+            if (verbose_err) {
+                if (fail_count <= 25u) {
+                    fprintf(stderr, "  [%u] %s | ctx: %s\n", fail_count, buf, ctx.c_str());
+                }
+            } else {
+                return fail(buf);
+            }
         }
+    }
+    if (fail_count > 0u) {
+        fprintf(stderr, "  Total codegen jobs: %u, passed: %u, failed: %u\n",
+                num_jobs, num_jobs - fail_count, fail_count);
+        return fail(first_err.c_str());
     }
 
     if (out_wall_ms) {

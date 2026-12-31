@@ -1294,6 +1294,109 @@ int main(void) {
     if (g_fail == fails_before) printf("  Test 13: PASS (temp-slot reuse, ULL const, float const fold, sizeof(arr), stat/sscanf)\n");
 }
 
+static void run_test14_sqlite3_regressions() {
+    printf("\n=== Test 14: SQLite 3.55 Regressions (>64-field struct, fn-ptr cast/local, 200-case switch, offsetof union) ===\n");
+    int fails_before = g_fail;
+    std::string tmp = make_work_dir();
+    std::string cpath = tmp + "/t14_sqlite_reg.c";
+    std::string exe = tmp + "/t14_sqlite_reg";
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+    const char* src = R"C(
+#include <stdio.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include <errno.h>
+
+/* 1. >64 fields struct (flat pending_fields stack) */
+#define F8(p) int p##0, p##1, p##2, p##3, p##4, p##5, p##6, p##7;
+struct BigStruct {
+    F8(a) F8(b) F8(c) F8(d) F8(e) F8(f) F8(g) F8(h)
+    F8(i) F8(j)
+    int tail;
+};
+
+/* 2. Function-pointer cast & local function-pointer declaration (E->dres preservation) */
+static int add3(int a, int b, int c) { return a + b * 10 + c * 100; }
+typedef void (*any_fn)(void);
+static struct { any_fn fn; } g_tab[1] = { { (any_fn)add3 } };
+
+static int test_fnptr(void) {
+    int (*local_fn)(int, int, int) = add3;
+    int r1 = local_fn(1, 2, 3);
+    int r2 = ((int(*)(int, int, int))g_tab[0].fn)(4, 5, 6);
+    static void *p_cast = (void *)&g_tab;
+    if (p_cast != (void *)&g_tab) return -1;
+    return r1 + r2;
+}
+
+/* 3. Local union with offsetof + sizeof array bound (sqlite3ResolveSelfReference pattern) */
+struct FakeItem { const char *name; void *ptr; long aux; };
+struct FakeList { int n; int alloc; struct FakeItem a[1]; };
+#define SZ_FLIST_2 (offsetof(struct FakeList, a) + sizeof(struct FakeItem) * 2)
+
+static int test_local_union_offsetof(void) {
+    struct FakeList *p = NULL;
+    int sentinel = 0x55aa1234;
+    union {
+        struct FakeList fl;
+        unsigned char space[SZ_FLIST_2];
+    } u;
+    if (sizeof(u) < SZ_FLIST_2) return 1;
+    memset(&u, 0, sizeof(u));
+    p = &u.fl;
+    p->n = 2;
+    p->a[0].name = "col0";
+    p->a[1].name = "col1";
+    p->a[1].aux = 987654L;
+    if (sentinel != 0x55aa1234) return 2;
+    if (p->n != 2 || strcmp(p->a[1].name, "col1") != 0 || p->a[1].aux != 987654L) return 3;
+    return 0;
+}
+
+/* 4. >128-case switch (flat LIFO sw_cases pool) */
+#define C10(b) \
+    case (b)+0: return (b)*3+0; case (b)+1: return (b)*3+1; \
+    case (b)+2: return (b)*3+2; case (b)+3: return (b)*3+3; \
+    case (b)+4: return (b)*3+4; case (b)+5: return (b)*3+5; \
+    case (b)+6: return (b)*3+6; case (b)+7: return (b)*3+7; \
+    case (b)+8: return (b)*3+8; case (b)+9: return (b)*3+9;
+static int big_switch(int x) {
+    switch (x) {
+        C10(0) C10(10) C10(20) C10(30) C10(40)
+        C10(50) C10(60) C10(70) C10(80) C10(90)
+        C10(100) C10(110) C10(120) C10(130) C10(140)
+        C10(150) C10(160) C10(170) C10(180) C10(190)
+        default: return -1;
+    }
+}
+
+int main(void) {
+    struct BigStruct bs;
+    memset(&bs, 0, sizeof(bs));
+    bs.tail = 777;
+    if (sizeof(struct BigStruct) != 81 * sizeof(int) || bs.tail != 777) return 1;
+    if (test_fnptr() != (321 + 654)) return 2;
+    if (test_local_union_offsetof() != 0) return 3;
+    if (big_switch(0) != 0 || big_switch(148) != 428 || big_switch(199) != 579 || big_switch(200) != -1) return 4;
+    if (!isinf((double)INFINITY) || !signbit(-0.0) || signbit(0.0)) return 5;
+    if (FILENAME_MAX != 1024 || ETIMEDOUT != 60) return 6;
+    printf("T14 PASS\n");
+    return 0;
+}
+)C";
+    check(write_text(cpath, src), "t14: write C source");
+    CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(cpath) + " -lm -o " + sh_quote(exe) + " 2>&1");
+    check(comp.exit_code == 0, "t14: gpucc-metal compile ok: " + comp.output);
+    if (comp.exit_code == 0) {
+        CmdResult rr = run_cmd(sh_quote(exe) + " 2>&1");
+        check(rr.exit_code == 0, "t14: native run exit 0: " + rr.output);
+        check(rr.output.find("T14 PASS") != std::string::npos, "t14: stdout T14 PASS");
+    }
+    if (g_fail == fails_before) printf("  Test 14: PASS (>64-field struct, fn-ptr cast/local, 200-case switch, offsetof union, signbit/INFINITY)\n");
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -1323,6 +1426,7 @@ int main(int argc, char** argv) {
     run_test11_zlib_regressions();
     run_test12_lua_regressions();
     run_test13_realworld_regressions();
+    run_test14_sqlite3_regressions();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

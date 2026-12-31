@@ -2,6 +2,13 @@
 #define _GPUCC_DARWIN_MATH_H
 
 #define HUGE_VAL (__builtin_inf())
+#define INFINITY ((float)__builtin_inf())
+#define NAN      ((float)__builtin_nan(""))
+#define isnan(x) ((x) != (x))
+#define isinf(x) (((x) == __builtin_inf()) || ((x) == -__builtin_inf()))
+#define isfinite(x) (!isnan(x) && !isinf(x))
+extern int __signbitd(double x);
+#define signbit(x) __signbitd((double)(x))
 
 double fabs(double x);
 float fabsf(float x);

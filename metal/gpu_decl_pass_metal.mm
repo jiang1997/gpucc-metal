@@ -265,10 +265,22 @@ bool run_gpu_decl_pass_metal(
     const DeclTuSlice* hs = out.tu_slices.ptr<DeclTuSlice>();
     for (uint32_t t = 0; t < num_tus; t++) {
         if (hs[t].error_code != 0 || hs[t].overflow_flags != 0u) {
-            char buf[256];
+            char buf[384];
+            char tokbuf[80];
+            tokbuf[0] = '\0';
+            if (hs[t].error_tok < ts.total_tokens && ts.d_off && ts.d_len && ts.src_buf) {
+                uint32_t toff = ts.d_off[hs[t].error_tok];
+                uint32_t tlen = ts.d_len[hs[t].error_tok];
+                uint32_t cp = (tlen < 72u) ? tlen : 72u;
+                const char* sb = (const char*)[ts.src_buf contents];
+                if (sb && toff + cp <= [ts.src_buf length]) {
+                    memcpy(tokbuf, sb + toff, cp);
+                    tokbuf[cp] = '\0';
+                }
+            }
             snprintf(buf, sizeof(buf),
-                     "decl pass TU %u failed: error_code=%d error_tok=%u overflow_flags=0x%x",
-                     t, hs[t].error_code, hs[t].error_tok, hs[t].overflow_flags);
+                     "decl pass TU %u failed: error_code=%d error_tok=%u overflow_flags=0x%x tok='%s'",
+                     t, hs[t].error_code, hs[t].error_tok, hs[t].overflow_flags, tokbuf);
             if (out_error) *out_error = buf;
             out.reset_for_reuse();
             if (out_wall_ms) {
