@@ -387,6 +387,14 @@ kernel void k_pp_expand_chunks(
                         p = st.frames[0].pos;
                         ln = st.frames[0].line;
                         st.frame_sp = 0u;
+                        st.tok_used = 0u;
+                        st.cap_used = 0u;
+                        st.arena_used = 0u;
+                        st.hide_used = 0u;
+                        st.inv_sp = 0u;
+                        st.arg_sp = 0u;
+                        st.cap_depth = 0u;
+                        st.pend_valid = 0u;
                         run_start = p;
                         if (st.out_used > 0u && p < end && !pp_is_space(vfs_slab[p])) {
                             pp2_out_byte(st, (uchar)' ');

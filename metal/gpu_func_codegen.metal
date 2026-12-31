@@ -15,16 +15,16 @@ constant uint CG_MAX_WORKERS = 512u;
 struct CgEnv;
 struct CgScratch;
 
-constant int CG_MAX_LOCALS = 128;
-constant int CG_MAX_FRAMES = 96;
+constant int CG_MAX_LOCALS = 256;
+constant int CG_MAX_FRAMES = 256;
 constant int CG_MAX_ARGS = 192;
 constant int CG_MAX_PFX = 128;
 constant int CG_MAX_GOTOS = 96;
 constant int CG_MAX_LOOPS = 16;
 constant int CG_MAX_SWITCH = 4;
-constant int CG_MAX_CASES_PER_SW = 32;
+constant int CG_MAX_CASES_PER_SW = 128;
 constant int CG_MAX_TASKS = 64;
-constant int CG_MAX_TMPSTR = 512;
+constant int CG_MAX_TMPSTR = 2048;
 
 // CgVal flags
 constant uint CG_VF_BF_UNSIGNED = 1u << 0;
@@ -64,6 +64,8 @@ constant uint CG_LF_VLA    = 1u << 1;
 constant uint CG_LF_TYPEDEF = 1u << 2;
 constant uint CG_LF_PARAM  = 1u << 3;
 constant uint CG_LF_EXTERN = 1u << 4;
+constant uint CG_LF_TAG    = 1u << 5;
+constant uint CG_LF_ENUMVAL = 1u << 6;
 
 struct CgLabelInfo {
     ulong hash;
@@ -1267,6 +1269,20 @@ inline device CgVal* cg_arg_arena(device CgEnv* E) {
 inline int cg_find_local_name(device CgEnv* E, uint off, uint len) {
     device CgLocal* L = cg_locals(E);
     for (int i = E->num_locals - 1; i >= 0; i--) {
+        if ((L[i].flags & CG_LF_TAG) != 0u) continue;
+        if (L[i].name_len != len) continue;
+        uint ok = 1u;
+        for (uint k = 0u; k < len; k++) {
+            if (E->src[L[i].name_off + k] != E->src[off + k]) { ok = 0u; break; }
+        }
+        if (ok != 0u) return i;
+    }
+    return -1;
+}
+inline int cg_find_local_tag(device CgEnv* E, uint off, uint len) {
+    device CgLocal* L = cg_locals(E);
+    for (int i = E->num_locals - 1; i >= 0; i--) {
+        if ((L[i].flags & CG_LF_TAG) == 0u) continue;
         if (L[i].name_len != len) continue;
         uint ok = 1u;
         for (uint k = 0u; k < len; k++) {
@@ -1313,6 +1329,8 @@ inline uint cg_lookup_typedef_tid(device CgEnv* E, uint off, uint len, ulong h) 
     return tu_find_typedef_tid(E->syms, E->sym_hash, E->hash_cap, h, E->src, off, len);
 }
 inline uint cg_lookup_tag_tid(device CgEnv* E, uint off, uint len, ulong h) {
+    int li = cg_find_local_tag(E, off, len);
+    if (li >= 0) return cg_locals(E)[li].tid;
     return tu_find_tag_tid(E->syms, E->tag_hash, E->hash_cap, h, E->src, off, len);
 }
 inline void cg_skip_attrs(device CgEnv* E, thread uint* io_pos) {
@@ -1394,6 +1412,290 @@ inline uint cg_looks_like_decl_start(device CgEnv* E, uint pos) {
     return cg_looks_like_type_start(E, pos);
 }
 
+struct CgLocalAggFrame {
+    uint tid;
+    uint is_union;
+    uint cur_off;
+    uint max_al;
+    uint max_sz;
+    uint p;
+    uint end_b;
+    uint fcnt;
+    FieldRec flds[24];
+};
+
+// Strictly acyclic, iterative function-local struct/union/enum parser.
+inline uint cg_parse_local_agg_def(device CgEnv* E, uchar kw_kind,
+                                   uint tag_off, uint tag_len, uint lbrace,
+                                   thread uint* out_pos)
+{
+    uint rb = cg_find_match(E, lbrace);
+    if (rb <= lbrace || rb > E->body_end) {
+        cg_set_error(E, CG_ERR_SYNTAX, lbrace);
+        return 0xFFFFFFFFu;
+    }
+    if (kw_kind == (uchar)TK_ENUM) {
+        uint etid = cg_alloc_ltype(E, (uchar)TY_ENUM);
+        if ((etid & CG_LOCAL_TAG) != 0u) {
+            uint li = etid & CG_LOCAL_INDEX_MASK;
+            E->ltypes[li].size = 4u;
+            E->ltypes[li].align = 4u;
+            E->ltypes[li].is_complete = 1u;
+        }
+        if (tag_len > 0u) {
+            ulong th = decl_hash_src(E->src, tag_off, tag_len);
+            cg_add_local(E, tag_off, tag_len, th, etid, 0, CG_LF_TAG, 0u, 0u);
+        }
+        long next_val = 0L;
+        uint p = lbrace + 1u;
+        while (p < rb && !E->fatal) {
+            if (cgk(E, p) != (uchar)TK_IDENT) { p++; continue; }
+            uint no = E->tok_off[p], nl = E->tok_len[p];
+            ulong nh = decl_hash_src(E->src, no, nl);
+            p++;
+            if (p < rb && cgk(E, p) == (uchar)TK_ASSIGN) {
+                p++;
+                uint vs = p;
+                int dp = 0, db = 0, dc = 0;
+                while (p < rb) {
+                    uchar ck = cgk(E, p);
+                    if (ck == (uchar)TK_LPAREN) dp++;
+                    else if (ck == (uchar)TK_RPAREN && dp > 0) dp--;
+                    else if (ck == (uchar)TK_LBRACK) db++;
+                    else if (ck == (uchar)TK_RBRACK && db > 0) db--;
+                    else if (ck == (uchar)TK_LBRACE) dc++;
+                    else if (ck == (uchar)TK_RBRACE && dc > 0) dc--;
+                    else if (ck == (uchar)TK_COMMA && dp == 0 && db == 0 && dc == 0) break;
+                    p++;
+                }
+                ulong cv = 0UL; uint ok = 0u;
+                cg_simple_const_range(E, vs, p, &cv, &ok);
+                if (ok != 0u) next_val = (long)cv;
+            }
+            cg_add_local(E, no, nl, nh, TID_I32, (int)next_val, CG_LF_ENUMVAL, 0u, 0u);
+            next_val++;
+            if (p < rb && cgk(E, p) == (uchar)TK_COMMA) p++;
+        }
+        *out_pos = rb + 1u;
+        return etid;
+    }
+
+    CgLocalAggFrame stk[6];
+    uint sp = 0u;
+    uint root_tid = cg_alloc_ltype(E, (kw_kind == (uchar)TK_UNION) ? (uchar)TY_UNION : (uchar)TY_STRUCT);
+    if (E->fatal) return 0xFFFFFFFFu;
+    if (tag_len > 0u) {
+        ulong th = decl_hash_src(E->src, tag_off, tag_len);
+        cg_add_local(E, tag_off, tag_len, th, root_tid, 0, CG_LF_TAG, 0u, 0u);
+    }
+    stk[0].tid = root_tid;
+    stk[0].is_union = (kw_kind == (uchar)TK_UNION) ? 1u : 0u;
+    stk[0].cur_off = 0u;
+    stk[0].max_al = 1u;
+    stk[0].max_sz = 0u;
+    stk[0].p = lbrace + 1u;
+    stk[0].end_b = rb;
+    stk[0].fcnt = 0u;
+    sp = 1u;
+
+    uint pending_child_tid = 0xFFFFFFFFu;
+    uint guard = 0u;
+    while (sp > 0u && !E->fatal && guard < 4096u) {
+        guard++;
+        thread CgLocalAggFrame& F = stk[sp - 1u];
+        if (pending_child_tid == 0xFFFFFFFFu) {
+            while (F.p < F.end_b && cgk(E, F.p) == (uchar)TK_SEMI) F.p++;
+            if (F.p >= F.end_b) {
+                uint fbase = E->num_lfields;
+                if (fbase + F.fcnt > E->lfield_cap) {
+                    cg_set_overflow(E, CG_OVF_LFIELD);
+                    return 0xFFFFFFFFu;
+                }
+                for (uint i = 0u; i < F.fcnt; i++) E->lfields[fbase + i] = F.flds[i];
+                E->num_lfields = fbase + F.fcnt;
+                uint sz = F.is_union ? F.max_sz : F.cur_off;
+                uint al = F.max_al ? F.max_al : 1u;
+                sz = (sz + al - 1u) & ~(al - 1u);
+                if ((F.tid & CG_LOCAL_TAG) != 0u) {
+                    uint li = F.tid & CG_LOCAL_INDEX_MASK;
+                    E->ltypes[li].size = sz;
+                    E->ltypes[li].align = (ushort)al;
+                    E->ltypes[li].members_start = CG_LOCAL_TAG | fbase;
+                    E->ltypes[li].members_count = F.fcnt;
+                    E->ltypes[li].is_complete = 1u;
+                }
+                uint finished_tid = F.tid;
+                uint next_p = F.end_b + 1u;
+                sp--;
+                if (sp == 0u) {
+                    *out_pos = next_p;
+                    return finished_tid;
+                }
+                stk[sp - 1u].p = next_p;
+                pending_child_tid = finished_tid;
+                continue;
+            }
+        }
+
+        uint fbase_tid = 0xFFFFFFFFu;
+        if (pending_child_tid != 0xFFFFFFFFu) {
+            fbase_tid = pending_child_tid;
+            pending_child_tid = 0xFFFFFFFFu;
+        } else {
+            uint spec = 0u;
+            uint p = F.p;
+            uint sguard = 0u;
+            uint pushed_child = 0u;
+            while (p < F.end_b && sguard < 64u) {
+                sguard++;
+                uchar ck = cgk(E, p);
+                if (ck == (uchar)TK_CONST || ck == (uchar)TK_VOLATILE || ck == (uchar)TK_RESTRICT ||
+                    ck == (uchar)TK_EXTENSION) { p++; continue; }
+                if (ck == (uchar)TK_ATTRIBUTE || ck == (uchar)TK_ALIGNAS) { cg_skip_attrs(E, &p); continue; }
+                if (ck == (uchar)TK_VOID) { spec |= 1u << 0; p++; continue; }
+                if (ck == (uchar)TK_BOOL) { spec |= 1u << 1; p++; continue; }
+                if (ck == (uchar)TK_CHAR_KW) { spec |= 1u << 2; p++; continue; }
+                if (ck == (uchar)TK_SHORT) { spec |= 1u << 3; p++; continue; }
+                if (ck == (uchar)TK_INT_KW) { spec |= 1u << 4; p++; continue; }
+                if (ck == (uchar)TK_LONG) {
+                    if ((spec & (1u << 5)) != 0u) spec |= 1u << 6; else spec |= 1u << 5;
+                    p++; continue;
+                }
+                if (ck == (uchar)TK_FLOAT_KW || ck == (uchar)TK_FLOAT32 || ck == (uchar)TK_FLOAT32X) { spec |= 1u << 7; p++; continue; }
+                if (ck == (uchar)TK_DOUBLE || ck == (uchar)TK_FLOAT64 || ck == (uchar)TK_FLOAT64X) { spec |= 1u << 8; p++; continue; }
+                if (ck == (uchar)TK_SIGNED) { spec |= 1u << 9; p++; continue; }
+                if (ck == (uchar)TK_UNSIGNED) { spec |= 1u << 10; p++; continue; }
+                if (ck == (uchar)TK_INT128) { spec |= 1u << 11; p++; continue; }
+                if (ck == (uchar)TK_BUILTIN_VA_LIST) { spec |= 1u << 12; p++; continue; }
+                if (ck == (uchar)TK_STRUCT || ck == (uchar)TK_UNION) {
+                    uchar subk = ck;
+                    p++;
+                    uint sto = 0u, stl = 0u;
+                    if (p < F.end_b && cgk(E, p) == (uchar)TK_IDENT) {
+                        sto = E->tok_off[p]; stl = E->tok_len[p];
+                        ulong sh = decl_hash_src(E->src, sto, stl);
+                        uint found = cg_lookup_tag_tid(E, sto, stl, sh);
+                        if (found != 0xFFFFFFFFu) fbase_tid = found;
+                        p++;
+                    }
+                    if (p < F.end_b && cgk(E, p) == (uchar)TK_LBRACE) {
+                        if (sp >= 6u) { cg_set_error(E, CG_ERR_TOO_DEEP, p); return 0xFFFFFFFFu; }
+                        uint sub_rb = cg_find_match(E, p);
+                        if (sub_rb <= p || sub_rb >= F.end_b) { cg_set_error(E, CG_ERR_SYNTAX, p); return 0xFFFFFFFFu; }
+                        uint ctid = cg_alloc_ltype(E, (subk == (uchar)TK_UNION) ? (uchar)TY_UNION : (uchar)TY_STRUCT);
+                        if (E->fatal) return 0xFFFFFFFFu;
+                        if (stl > 0u) {
+                            ulong sh = decl_hash_src(E->src, sto, stl);
+                            cg_add_local(E, sto, stl, sh, ctid, 0, CG_LF_TAG, 0u, 0u);
+                        }
+                        stk[sp].tid = ctid;
+                        stk[sp].is_union = (subk == (uchar)TK_UNION) ? 1u : 0u;
+                        stk[sp].cur_off = 0u;
+                        stk[sp].max_al = 1u;
+                        stk[sp].max_sz = 0u;
+                        stk[sp].p = p + 1u;
+                        stk[sp].end_b = sub_rb;
+                        stk[sp].fcnt = 0u;
+                        sp++;
+                        pushed_child = 1u;
+                        break;
+                    }
+                    continue;
+                }
+                if (ck == (uchar)TK_IDENT && fbase_tid == 0xFFFFFFFFu && spec == 0u) {
+                    uint no = E->tok_off[p], nl = E->tok_len[p];
+                    ulong nh = decl_hash_src(E->src, no, nl);
+                    uint td = cg_lookup_typedef_tid(E, no, nl, nh);
+                    if (td != 0xFFFFFFFFu) { fbase_tid = td; p++; continue; }
+                }
+                break;
+            }
+            if (pushed_child != 0u) continue;
+            if (fbase_tid == 0xFFFFFFFFu) fbase_tid = cg_resolve_spec_flags(spec);
+            if (fbase_tid == 0xFFFFFFFFu) { cg_set_error(E, CG_ERR_BAD_TYPE, F.p); return 0xFFFFFFFFu; }
+            F.p = p;
+        }
+
+        if (F.p < F.end_b && cgk(E, F.p) == (uchar)TK_SEMI) {
+            uint fsz = cg_tsize(E, fbase_tid);
+            uint fal = cg_talign(E, fbase_tid); if (fal == 0u) fal = 1u;
+            uint foff = F.is_union ? 0u : ((F.cur_off + fal - 1u) & ~(fal - 1u));
+            if (F.fcnt < 24u) {
+                FieldRec fr;
+                fr.name_hash = 0UL; fr.name_off = 0u; fr.name_len = 0u;
+                fr.type_id = fbase_tid; fr.offset = foff;
+                fr.bit_offset = 0u; fr.bit_width = 0u; fr.is_anon = 1u; fr._pad = 0u;
+                F.flds[F.fcnt++] = fr;
+            }
+            if (fal > F.max_al) F.max_al = fal;
+            if (F.is_union) { if (fsz > F.max_sz) F.max_sz = fsz; }
+            else F.cur_off = foff + fsz;
+            F.p++;
+            continue;
+        }
+        // Simple acyclic declarator loop: *qualifiers, (*fn)(...), name, [N], comma/semi
+        while (F.p < F.end_b && !E->fatal) {
+            uint ftid = fbase_tid;
+            uint fno = 0u, fnl = 0u;
+            ulong fnh = 0UL;
+            while (F.p < F.end_b && cgk(E, F.p) == (uchar)TK_STAR) {
+                ftid = cg_make_ptr(E, ftid);
+                F.p++;
+                while (F.p < F.end_b && (cgk(E, F.p) == (uchar)TK_CONST ||
+                       cgk(E, F.p) == (uchar)TK_VOLATILE || cgk(E, F.p) == (uchar)TK_RESTRICT)) F.p++;
+            }
+            if (F.p < F.end_b && cgk(E, F.p) == (uchar)TK_LPAREN) {
+                // Function pointer field: T (*name)(...)
+                uint m = cg_find_match(E, F.p);
+                uint q = F.p + 1u;
+                while (q < m && cgk(E, q) == (uchar)TK_STAR) q++;
+                if (q < m && cgk(E, q) == (uchar)TK_IDENT) {
+                    fno = E->tok_off[q]; fnl = E->tok_len[q];
+                    fnh = decl_hash_src(E->src, fno, fnl);
+                }
+                ftid = TID_PTR;
+                F.p = (m + 1u <= F.end_b) ? (m + 1u) : F.end_b;
+                if (F.p < F.end_b && cgk(E, F.p) == (uchar)TK_LPAREN) {
+                    uint pm = cg_find_match(E, F.p);
+                    F.p = (pm + 1u <= F.end_b) ? (pm + 1u) : F.end_b;
+                }
+            } else if (F.p < F.end_b && cgk(E, F.p) == (uchar)TK_IDENT) {
+                fno = E->tok_off[F.p]; fnl = E->tok_len[F.p];
+                fnh = decl_hash_src(E->src, fno, fnl);
+                F.p++;
+            }
+            uint dims[4]; uint ndims = 0u;
+            while (F.p < F.end_b && cgk(E, F.p) == (uchar)TK_LBRACK) {
+                uint bm = cg_find_match(E, F.p);
+                ulong alen = 0UL; uint ok = 0u;
+                if (bm > F.p + 1u) cg_simple_const_range(E, F.p + 1u, bm, &alen, &ok);
+                if (ndims < 4u) dims[ndims++] = (ok != 0u) ? (uint)alen : 0u;
+                F.p = (bm + 1u <= F.end_b) ? (bm + 1u) : F.end_b;
+            }
+            for (int di = (int)ndims - 1; di >= 0; di--) ftid = cg_make_array(E, ftid, dims[di]);
+            uint fsz = cg_tsize(E, ftid);
+            uint fal = cg_talign(E, ftid); if (fal == 0u) fal = 1u;
+            uint foff = F.is_union ? 0u : ((F.cur_off + fal - 1u) & ~(fal - 1u));
+            if (F.fcnt < 24u) {
+                FieldRec fr;
+                fr.name_hash = fnh; fr.name_off = fno; fr.name_len = fnl;
+                fr.type_id = ftid; fr.offset = foff;
+                fr.bit_offset = 0u; fr.bit_width = 0u;
+                fr.is_anon = (fnl == 0u) ? 1u : 0u; fr._pad = 0u;
+                F.flds[F.fcnt++] = fr;
+            }
+            if (fal > F.max_al) F.max_al = fal;
+            if (F.is_union) { if (fsz > F.max_sz) F.max_sz = fsz; }
+            else F.cur_off = foff + fsz;
+            if (F.p < F.end_b && cgk(E, F.p) == (uchar)TK_COMMA) { F.p++; continue; }
+            if (F.p < F.end_b && cgk(E, F.p) == (uchar)TK_SEMI) { F.p++; break; }
+            break;
+        }
+    }
+    cg_set_error(E, CG_ERR_SYNTAX, lbrace);
+    return 0xFFFFFFFFu;
+}
+
 // Parse declaration specifiers (type part only; storage/qualifiers skipped).
 inline uint cg_specs_leaf(device CgEnv* E, uint pos, uint limit, thread uint* out_pos) {
     uint spec = 0u;
@@ -1431,6 +1733,7 @@ inline uint cg_specs_leaf(device CgEnv* E, uint pos, uint limit, thread uint* ou
         if (k == (uchar)TK_FLOAT64 || k == (uchar)TK_FLOAT64X) { spec |= 1u << 8; p++; continue; }
         if (k == (uchar)TK_FLOAT32X) { spec |= 1u << 7; p++; continue; }
         if (k == (uchar)TK_STRUCT || k == (uchar)TK_UNION || k == (uchar)TK_ENUM) {
+            uchar kw = k;
             p++;
             uint tag_off = 0u, tag_len = 0u;
             if (cgk(E, p) == (uchar)TK_IDENT) {
@@ -1441,9 +1744,15 @@ inline uint cg_specs_leaf(device CgEnv* E, uint pos, uint limit, thread uint* ou
                 p++;
             }
             if (cgk(E, p) == (uchar)TK_LBRACE) {
-                cg_set_error(E, CG_ERR_UNSUPPORTED, p);
-                *out_pos = p;
-                return 0xFFFFFFFFu;
+                uint nextp = p;
+                uint dtid = cg_parse_local_agg_def(E, kw, tag_off, tag_len, p, &nextp);
+                if (E->fatal || dtid == 0xFFFFFFFFu) {
+                    *out_pos = p;
+                    return 0xFFFFFFFFu;
+                }
+                base = dtid;
+                p = nextp;
+                continue;
             }
             if (base == 0xFFFFFFFFu) {
                 cg_set_error(E, CG_ERR_BAD_TYPE, p);
@@ -5843,6 +6152,20 @@ inline void cg_step_primary(device CgEnv* E, device CgFrame* F) {
             E->pos = m + 1u;
         }
         cg_return_val(E, cg_make_void_val());
+        return;
+    }
+    if (k == (uchar)TK_BUILTIN_INF || k == (uchar)TK_BUILTIN_NAN) {
+        E->pos = p + 1u;
+        if (cgk(E, E->pos) == (uchar)TK_LPAREN) {
+            uint m = cg_find_match(E, E->pos);
+            E->pos = m + 1u;
+        }
+        ulong bits = (k == (uchar)TK_BUILTIN_INF) ? 0x7FF0000000000000UL : 0x7FF8000000000000UL;
+        CgVal res = cg_new_scalar_val(E, TID_F64);
+        cg_mov_imm64(E, (uchar)A64_X0, bits);
+        cg_op(E, (uchar)A64_IR_FMOV_G2F64, (uchar)A64_V0, (uchar)A64_X0, 0, 0, 0);
+        cg_store_fp(E, (uchar)A64_V0, res.slot, TID_F64);
+        cg_return_val(E, res);
         return;
     }
     if (k == (uchar)TK_BUILTIN_BSWAP16 || k == (uchar)TK_BUILTIN_BSWAP32 ||

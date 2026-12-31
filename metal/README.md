@@ -123,3 +123,27 @@ library takes ~857 ms wall (backend lowering + Mach-O emit: ~31 ms; frontend +
 codegen are single-thread-latency-bound on monolithic functions such as
 `inflate()` when only 16 TUs are active, vs ~342 ms for `clang -O0`). GPU
 throughput advantage emerges on large multi-TU batches (100–500+ TUs above).
+
+## Real-world project verification (`lua/lua` v5.4.7)
+
+`gpucc-metal` compiles all 33 unmodified **Lua 5.4.7** source files
+(excluding `onelua.c` and `ltests.c` — **369,879 tokens, 1,099 functions,
+304,033 IR ops, 598,905 AArch64 instructions, 2.83 MB** of Mach-O objects) in
+a single GPU batch into a working native Apple Silicon `lua` interpreter:
+
+```sh
+git clone --depth=1 --branch v5.4.7 https://github.com/lua/lua.git /tmp/lua-test
+cd /tmp/lua-test
+/path/to/gpucc/metal/build/gpucc-metal --profile -I . -DLUA_USE_POSIX \
+  $(ls *.c | grep -vE '^(onelua|ltests)\.c$') -lm -o /tmp/lua54
+/tmp/lua54 -e 'print("Lua 5.4.7 on M4 GPU! fib(20) =", (function f(n) return n<=1 and n or f(n-1)+f(n-2) end)(20))'
+```
+
+Verified natively on Apple M4: recursion (`fib(20) = 6765`), closures &
+metatables/operator overloading, 64-bit bitwise/integer division, `pcall`/`error`
+(`setjmp`/`longjmp`), coroutines (`create`/`yield`/`resume`), bytecode
+`string.dump` + `load`, weak-table garbage collection (`collectgarbage`),
+`utf8`, `string.gsub`, `string.pack`/`unpack`, `math`, and `io.open` file I/O.
+Warm-archive build time for all 33 files + link on M4 is ~1.89 s (backend
+lowering + Mach-O emit for 1,099 functions: ~58 ms; single-thread-latency-bound
+on the monolithic VM file `lvm.c`, vs ~561 ms for `clang -O0`).

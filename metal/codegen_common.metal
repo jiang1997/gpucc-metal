@@ -115,7 +115,7 @@ struct CgExtSym {
 };
 static_assert(sizeof(CgExtSym) == 8, "CgExtSym layout mismatch");
 
-constant uint CG_JOB_SCRATCH_BYTES = 65536u;
+constant uint CG_JOB_SCRATCH_BYTES = 131072u;
 
 struct CgRemapJobDesc {
     uint op_base;

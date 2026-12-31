@@ -1148,6 +1148,67 @@ int main(void) {
     if (g_fail == fails_before) printf("  Test 11: PASS (lvalue/void/struct ternary, unsized local arrays, Darwin POSIX headers)\n");
 }
 
+static void run_test12_lua_regressions() {
+    printf("\n=== Test 12: Local nested structs/enums, __builtin_inf/nan, setjmp (Lua 5.4 regressions) ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string cpath = wd + "/t12_lua_reg.c";
+    std::string exe = wd + "/t12_lua_reg";
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+    const char* src = R"C(
+#include <stdio.h>
+#include <math.h>
+#include <setjmp.h>
+#include <ctype.h>
+#include <sys/wait.h>
+
+static jmp_buf g_jb;
+static void do_jump(int v) { longjmp(g_jb, v); }
+
+static int check_local_agg_and_inf(void) {
+    struct cD { char c; union { long l; double d; void *p; } u; };
+    struct cD x;
+    x.c = 7;
+    x.u.l = 0x12345678L;
+    if (sizeof(struct cD) != 16) return 1;
+    if (x.c != 7 || x.u.l != 0x12345678L) return 2;
+
+    enum LocalE { LE_A = 10, LE_B, LE_C = 42 };
+    if (sizeof(enum LocalE) != 4) return 3;
+
+    double infv = HUGE_VAL;
+    double nanv = __builtin_nan("");
+    if (!(infv > 1e300)) return 4;
+    if (nanv == nanv) return 5;
+    if (tolower('A') != 'a' || !isdigit('7')) return 6;
+    if (!WIFEXITED(0x0500) || WEXITSTATUS(0x0500) != 5) return 7;
+    return 0;
+}
+
+int main(void) {
+    int rc = check_local_agg_and_inf();
+    if (rc != 0) return rc;
+    int j = setjmp(g_jb);
+    if (j == 0) {
+        do_jump(77);
+        return 20;
+    }
+    if (j != 77) return 21;
+    printf("T12 PASS\n");
+    return 0;
+}
+)C";
+    check(write_text(cpath, src), "t12: write C source");
+    CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(cpath) + " -lm -o " + sh_quote(exe) + " 2>&1");
+    check(comp.exit_code == 0, "t12: gpucc-metal compile ok: " + comp.output);
+    if (comp.exit_code == 0) {
+        CmdResult rr = run_cmd(sh_quote(exe) + " 2>&1");
+        check(rr.exit_code == 0, "t12: native run exit 0: " + rr.output);
+        check(rr.output.find("T12 PASS") != std::string::npos, "t12: stdout T12 PASS");
+    }
+    if (g_fail == fails_before) printf("  Test 12: PASS (local nested struct/union, __builtin_inf/nan, setjmp/longjmp)\n");
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -1175,6 +1236,7 @@ int main(int argc, char** argv) {
     run_test9_binary_archive_cache();
     run_test10_pool_stress();
     run_test11_zlib_regressions();
+    run_test12_lua_regressions();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
