@@ -190,10 +190,18 @@ static inline bool asm_build_tu_source(
             }
         }
 
-        // Assign distinct scratch registers (preferring x0..x15 not explicitly clobbered;
-        // if all scratch regs are clobbered, spill into callee-saved x20..x27 and save them).
+        // Assign distinct scratch registers:
+        // Pass 0: pre-bind explicit local register variables (register ... asm("xN"))
         std::vector<int> op_reg(nops, -1);
         uint32_t used_regs = clob_mask;
+        for (uint32_t i = 0; i < nops; i++) {
+            if (ops[i].kind == 0u && ops[i].fixed_reg >= 0 && ops[i].fixed_reg <= 28) {
+                int fr = (int)ops[i].fixed_reg;
+                op_reg[i] = fr;
+                used_regs |= (1u << fr);
+                if (fr >= 19 && fr <= 28) save_mask |= (1u << fr);
+            }
+        }
         auto alloc_reg = [&]() -> int {
             for (int r = 0; r <= 15; r++) {
                 if ((used_regs & (1u << r)) == 0u) {
@@ -212,7 +220,7 @@ static inline bool asm_build_tu_source(
         };
         // First pass: outputs & non-tied inputs & memory base pointers
         for (uint32_t i = 0; i < nops; i++) {
-            if (ops[i].kind == 0u || ops[i].kind == 1u) {
+            if ((ops[i].kind == 0u || ops[i].kind == 1u) && op_reg[i] < 0) {
                 op_reg[i] = alloc_reg();
             }
         }
@@ -284,6 +292,9 @@ static inline bool asm_build_tu_source(
                 return "[" + asm_reg_name(op_reg[idx], false) + "]";
             }
             // Register (or tied)
+            if (mod == 'a') {
+                return "[" + asm_reg_name(op_reg[idx], false) + "]";
+            }
             bool is32 = (op.width <= 4u);
             if (mod == 'w') is32 = true;
             else if (mod == 'x') is32 = false;
@@ -385,19 +396,33 @@ static inline bool asm_build_tu_source(
             out += "  stp x" + std::to_string(saved_regs[k]) + ", x" +
                    std::to_string(saved_regs[k + 1]) + ", [sp, #-16]!\n";
         }
-        // Dedicated 16-byte stack slot holds &asm_args[0] so x19 can be reloaded
-        // even if user assembly clobbers x19 (or x20..x27).
+        // Dedicated 16-byte stack slot holds &asm_args[0] so outputs can be stored
+        // safely even if user assembly clobbers x19..x28 or binds a fixed_reg to x19.
+        bool has_in_16 = false, has_out_16 = false;
+        for (uint32_t i = 0; i < nops; i++) {
+            if (ops[i].arg_slot == 0xFFu) continue;
+            if ((ops[i].kind == 1u || ops[i].dir == 1u || ops[i].dir == 2u) && op_reg[i] == 16) has_in_16 = true;
+            if ((ops[i].dir == 0u || ops[i].dir == 1u) && ops[i].kind == 0u && op_reg[i] == 16) has_out_16 = true;
+        }
+        int in_base = has_in_16 ? 17 : 16;
+        int out_base = has_out_16 ? 17 : 16;
         out += "  sub sp, sp, #16\n";
         out += "  str x0, [sp]\n";
-        out += "  mov x19, x0\n";
+        out += "  mov x" + std::to_string(in_base) + ", x0\n";
 
-        // Load inputs, inout initial values, and memory addresses from [x19, #slot*8]
-        for (uint32_t i = 0; i < nops; i++) {
-            const CgAsmOp& op = ops[i];
-            if (op.arg_slot == 0xFFu) continue;
-            if (op.kind == 1u || op.dir == 1u || op.dir == 2u) {
-                out += "  ldr x" + std::to_string(op_reg[i]) + ", [x19, #" +
-                       std::to_string((uint32_t)op.arg_slot * 8u) + "]\n";
+        // Load inputs, inout initial values, and memory addresses from [x<in_base>, #slot*8].
+        // Load any operand bound to in_base last (if both x16 and x17 were fixed).
+        for (int pass = 0; pass < 2; pass++) {
+            for (uint32_t i = 0; i < nops; i++) {
+                const CgAsmOp& op = ops[i];
+                if (op.arg_slot == 0xFFu) continue;
+                if (op.kind == 1u || op.dir == 1u || op.dir == 2u) {
+                    bool is_base = (op_reg[i] == in_base);
+                    if ((pass == 0 && is_base) || (pass == 1 && !is_base)) continue;
+                    out += "  ldr x" + std::to_string(op_reg[i]) + ", [x" +
+                           std::to_string(in_base) + ", #" +
+                           std::to_string((uint32_t)op.arg_slot * 8u) + "]\n";
+                }
             }
         }
 
@@ -406,12 +431,13 @@ static inline bool asm_build_tu_source(
         if (subst.empty() || subst.back() != '\n') out += "\n";
 
         auto emit_store_and_ret = [&](uint32_t ret_code) {
-            // Restore x19 = &asm_args[0] from the dedicated stack slot before storing outputs.
-            out += "  ldr x19, [sp]\n";
+            // Reload &asm_args[0] into x16/x17 (never collides with x0..x15/x19..x28 outputs).
+            out += "  ldr x" + std::to_string(out_base) + ", [sp]\n";
             for (uint32_t i = 0; i < nops; i++) {
                 const CgAsmOp& op = ops[i];
                 if ((op.dir == 0u || op.dir == 1u) && op.kind == 0u && op.arg_slot != 0xFFu) {
-                    out += "  str x" + std::to_string(op_reg[i]) + ", [x19, #" +
+                    out += "  str x" + std::to_string(op_reg[i]) + ", [x" +
+                           std::to_string(out_base) + ", #" +
                            std::to_string((uint32_t)op.arg_slot * 8u) + "]\n";
                 }
             }

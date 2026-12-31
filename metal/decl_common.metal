@@ -152,8 +152,10 @@ struct SymRec {
     ushort align;
     uchar is_alias;
     uchar _pad;
+    uint  sec_name_off;
+    uint  sec_name_len;
 };
-static_assert(sizeof(SymRec) == 56, "SymRec layout");
+static_assert(sizeof(SymRec) == 64, "SymRec layout");
 
 struct DeclDataReloc {
     uint tu_id;
@@ -1475,6 +1477,8 @@ inline uint tu_insert_tag(DeclTuSlice* sl, device SymRec* syms,
     rec.align = 0u;
     rec.is_alias = 0u;
     rec._pad = 0u;
+    rec.sec_name_off = 0u;
+    rec.sec_name_len = 0u;
     (void)src;
     syms[idx] = rec;
     if (hash_cap != 0u) tag_hash_tu[h & mask] = (int)idx;

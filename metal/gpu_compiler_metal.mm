@@ -4,12 +4,14 @@
 #include "gpu_decl_pass_metal.h"
 #include "gpu_func_codegen_metal.h"
 #include "host_arm64_asm_metal.h"
+#include "host_elf64_custom_sec_metal.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
+#include <unordered_set>
 #include <algorithm>
 #include <mutex>
 #include <unistd.h>
@@ -166,7 +168,7 @@ bool gpucc_compile_metal(
 
         // ---------------- Stage 3: GPU Decl Pass (3B) ----------------
         uint32_t opts_flags = (opts.unsigned_char ? 1u : 0u) | (opts.emit_elf64 ? 2u : 0u) |
-                              (opts.pic ? 4u : 0u);
+                              (opts.pic ? 4u : 0u) | (opts.general_regs_only ? 8u : 0u);
         std::string err;
         if (!run_gpu_decl_pass_metal(ts, d_tus, num_tus, decl,
                                      &prof.decl_gpu_ms, &prof.decl_wall_ms, &err, opts_flags)) {
@@ -234,10 +236,38 @@ bool gpucc_compile_metal(
         std::vector<uint8_t> static_is_data;
         std::vector<uint8_t> static_init_tmp;
         std::vector<std::vector<HostAsmSiteInfo>> tu_asm_sites(num_tus);
+        std::vector<std::vector<std::string>> tu_file_asms(num_tus);
         std::vector<std::vector<std::string>> tu_localize_syms(num_tus);
+        std::vector<std::vector<uint32_t>> tu_decl_maps(num_tus);
         uint32_t next_asm_uid = 1u;
 
+        bool best_effort = (getenv("GPUCC_BEST_EFFORT") != nullptr);
+        out_macho.failed_tus.clear();
+        std::vector<uint8_t> tu_failed(num_tus, 0u);
+        if (best_effort) {
+            for (uint32_t t = 0u; t < num_tus; t++) {
+                const DeclTuSlice& dsl = decl.slice(t);
+                if (dsl.error_code != 0 || dsl.overflow_flags != 0u) tu_failed[t] = 1u;
+            }
+            for (uint32_t ji = 0u; ji < cgout.num_jobs; ji++) {
+                const CgJobSlice& js = hjobs[ji];
+                if (js.error_code != 0 || js.overflow_flags != 0u ||
+                    js.num_ops > js.op_cap || js.ro_size > js.ro_cap ||
+                    js.num_static_vars > js.static_cap || js.sinit_size > js.sinit_cap ||
+                    js.num_srelocs > js.srel_cap || js.num_ro_syms > js.rosym_cap ||
+                    js.num_ext_syms > js.extsym_cap) {
+                    if (js.tu_id < num_tus) tu_failed[js.tu_id] = 1u;
+                }
+            }
+            out_macho.failed_tus = tu_failed;
+        }
+
         for (uint32_t tu = 0; tu < num_tus && ok != true; tu++) {
+            if (tu_failed[tu]) {
+                builder.begin_tu();
+                builder.end_tu(0u);
+                continue;
+            }
             // TU-unique 64-bit FNV-1a hash of input path + preprocessed source slice.
             uint64_t tu_hash = 14695981039346656037ULL;
             auto fnv_update = [&](const void* data, size_t n) {
@@ -256,9 +286,21 @@ bool gpucc_compile_metal(
             snprintf(tu_hash_hex, sizeof(tu_hash_hex), "%016llx", (unsigned long long)tu_hash);
 
             builder.begin_tu();
-            uint32_t bss_size = 0u;
-            std::vector<uint32_t> map = export_decl_tu_to_arm64_builder(decl, tu, ts, builder, &bss_size, opts.emit_elf64);
             const DeclTuSlice& dsl = decl.slice(tu);
+            std::vector<uint8_t> emitted_text_mask(dsl.num_syms, 0u);
+            {
+                uint32_t j_s = cgout.tu_job_start[tu];
+                uint32_t j_e = cgout.tu_job_start[tu + 1u];
+                for (uint32_t ji = j_s; ji < j_e; ji++) {
+                    uint32_t si = hjobs[ji].sym_idx;
+                    if (si < dsl.num_syms) emitted_text_mask[si] = 1u;
+                }
+            }
+            uint32_t bss_size = 0u;
+            std::vector<uint32_t> map = export_decl_tu_to_arm64_builder(
+                decl, tu, ts, builder, &bss_size, opts.emit_elf64,
+                emitted_text_mask.empty() ? nullptr : emitted_text_mask.data());
+            tu_decl_maps[tu] = map;
             uint32_t const_al = gpucc_max_u32(8u, dsl.rodata_max_align);
             uint32_t data_al = gpucc_max_u32(8u, dsl.data_max_align);
             uint32_t bss_al = gpucc_max_u32(8u, dsl.bss_max_align);
@@ -418,6 +460,50 @@ bool gpucc_compile_metal(
 
                 if (js.num_ops > js.op_cap) return fail("gpucc: job op count exceeds cap");
 
+                // Linux ARM64 static __always_inline alternative_has_cap_{likely,unlikely}(cpucap)
+                // passes a formal parameter into an inline-asm "i"(cpucap) immediate constraint
+                // (requires -O2 inlining). Under single-pass -O0 GPU compilation, lower it directly
+                // to the semantically equivalent runtime test_bit(cpucap, system_cpucaps).
+                if (opts.emit_elf64 && js.sym_idx < dsl.num_syms && js.op_cap >= 17u) {
+                    const SymRec& fsr = decl.tu_syms(tu)[js.sym_idx];
+                    if (fsr.is_synth_name == 0u && fsr.linkage == LINK_STATIC &&
+                        ((fsr.name_len == 26u && memcmp(ts.d_src + fsr.name_off, "alternative_has_cap_likely", 26) == 0) ||
+                         (fsr.name_len == 28u && memcmp(ts.d_src + fsr.name_off, "alternative_has_cap_unlikely", 28) == 0))) {
+                        uint32_t sc_sym = find_or_add_extern("system_cpucaps");
+                        Arm64IrOp* wops = cgout.ops.ptr<Arm64IrOp>() + js.op_base;
+                        auto mk = [](uint8_t op, uint8_t r1, uint8_t r2, uint8_t r3, uint32_t aux, uint64_t imm) {
+                            Arm64IrOp o{};
+                            o.op = op; o.r1 = r1; o.r2 = r2; o.r3 = r3; o.aux = aux; o.imm = imm;
+                            return o;
+                        };
+                        uint32_t n = 0u;
+                        wops[n++] = mk(A64_IR_PROLOGUE,     0, 0, 0, 0, 0);
+                        wops[n++] = mk(A64_IR_CMP_IMM64,    0, A64_X0, 0, 0, 128u);
+                        wops[n++] = mk(A64_IR_B_COND,       A64_CC_CS, 0, 0, 0u, 0); // b.hs .ret_false
+                        wops[n++] = mk(A64_IR_ADDR_SYM,     A64_X1, 0, 0, sc_sym, 0);
+                        wops[n++] = mk(A64_IR_LSR_IMM64,    A64_X2, A64_X0, 0, 0, 6u);
+                        wops[n++] = mk(A64_IR_LSL_IMM64,    A64_X2, A64_X2, 0, 0, 3u);
+                        wops[n++] = mk(A64_IR_ADD64,        A64_X1, A64_X1, A64_X2, 0, 0);
+                        wops[n++] = mk(A64_IR_LDR64,        A64_X1, A64_X1, 0, 0, 0);
+                        wops[n++] = mk(A64_IR_MOV_IMM64,    A64_X2, 0, 0, 0, 63u);
+                        wops[n++] = mk(A64_IR_AND64,        A64_X0, A64_X0, A64_X2, 0, 0);
+                        wops[n++] = mk(A64_IR_LSR64,        A64_X0, A64_X1, A64_X0, 0, 0);
+                        wops[n++] = mk(A64_IR_MOV_IMM64,    A64_X2, 0, 0, 0, 1u);
+                        wops[n++] = mk(A64_IR_AND64,        A64_X0, A64_X0, A64_X2, 0, 0);
+                        wops[n++] = mk(A64_IR_EPILOGUE_RET, 0, 0, 0, 0, 0);
+                        wops[n++] = mk(A64_IR_LABEL,        0, 0, 0, 0u, 0);
+                        wops[n++] = mk(A64_IR_MOV_IMM64,    A64_X0, 0, 0, 0, 0u);
+                        wops[n++] = mk(A64_IR_EPILOGUE_RET, 0, 0, 0, 0, 0);
+                        if (js.sym_idx >= map.size() || map[js.sym_idx] == UINT32_MAX) {
+                            return fail("gpucc: function symbol map missing");
+                        }
+                        builder.add_func_external(map[js.sym_idx], 1u, js.op_base, n);
+                        CgRemapJobDesc& rd = remap_jobs[ji];
+                        memset(&rd, 0, sizeof(rd)); // already uses final ObjSymInput indices
+                        continue;
+                    }
+                }
+
                 // --- Scan op symbol refs to populate GPU remap helper/ext tables ---
                 const Arm64IrOp* jops = cgout.ops.ptr<Arm64IrOp>() + js.op_base;
                 for (uint32_t oi = 0u; oi < js.num_ops; oi++) {
@@ -561,6 +647,50 @@ bool gpucc_compile_metal(
                     if (!changed) break;
                 }
             }
+            // Promote any static TU symbol referenced by file-scope asm("...")
+            // (e.g. Linux .initcall*.init `.long fn - .` or __setup) so ld -r binds it,
+            // then restore STB_LOCAL post-merge via tu_localize_syms.
+            {
+                uint32_t t0 = h_tus[tu].tok_start;
+                uint32_t t1 = t0 + h_tus[tu].tok_count;
+                tu_file_asms[tu] = asm_extract_file_scope(ts, t0, t1);
+                if (!tu_file_asms[tu].empty()) {
+                    std::string all_fasm;
+                    for (const auto& s : tu_file_asms[tu]) {
+                        all_fasm += s;
+                        all_fasm.push_back('\n');
+                    }
+                    auto is_id_c = [](char ch) -> bool {
+                        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                               (ch >= '0' && ch <= '9') || ch == '_';
+                    };
+                    std::unordered_set<std::string> fasm_ids;
+                    for (size_t i = 0; i < all_fasm.size(); ) {
+                        if (is_id_c(all_fasm[i])) {
+                            size_t j = i + 1;
+                            while (j < all_fasm.size() && is_id_c(all_fasm[j])) j++;
+                            fasm_ids.emplace(all_fasm.data() + i, j - i);
+                            i = j;
+                        } else {
+                            i++;
+                        }
+                    }
+                    uint32_t sym_end = (uint32_t)builder.in.syms.size();
+                    for (uint32_t s = tu_sym_start_before; s < sym_end; s++) {
+                        ObjSymInput& psym = builder.in.syms[s];
+                        if (psym.linkage != OBJ_LINK_LOCAL || psym.section == OBJ_SEC_UNDEF) continue;
+                        std::string sname((const char*)builder.in.sym_names.data() + psym.name_off,
+                                          psym.name_len);
+                        if (fasm_ids.count(sname)) {
+                            psym.linkage = OBJ_LINK_GLOBAL;
+                            auto& lz = tu_localize_syms[tu];
+                            if (std::find(lz.begin(), lz.end(), sname) == lz.end()) {
+                                lz.push_back(sname);
+                            }
+                        }
+                    }
+                }
+            }
             builder.set_section_aligns(const_al, data_al, bss_al);
             builder.end_tu(cur_bss);
         }
@@ -604,22 +734,55 @@ bool gpucc_compile_metal(
         prof.total_code_words = out_macho.total_code_words;
         prof.total_obj_bytes = out_macho.total_obj_bytes;
 
+        // ---------------- Stage 5a: ELF64 Custom Sections (only if TU uses section("...")) ----------------
+        if (opts.emit_elf64) {
+            for (uint32_t tu = 0; tu < num_tus; tu++) {
+                if (tu_failed[tu]) continue;
+                if (!elf_tu_has_custom_sections(decl, tu, ts)) continue;
+                std::vector<uint8_t> custom_obj;
+                std::string cerr;
+                if (!elf_emit_tu_with_custom_sections(builder.in, out_macho, decl, ts, tu,
+                                                      tu_decl_maps[tu], custom_obj, cerr)) {
+                    if (best_effort) {
+                        fprintf(stderr, "  [sec fail] TU %u: %s\n", tu, cerr.c_str());
+                        tu_failed[tu] = 1u;
+                        out_macho.failed_tus[tu] = 1u;
+                        continue;
+                    }
+                    return fail("gpucc: " + cerr);
+                }
+                if (out_macho.override_objs.size() < num_tus) out_macho.override_objs.resize(num_tus);
+                out_macho.override_objs[tu] = std::move(custom_obj);
+            }
+        }
+
         // ---------------- Stage 5b: Host ARM64 Inline/File-Scope Asm Merge (only if used) ----------------
         for (uint32_t tu = 0; tu < num_tus; tu++) {
-            uint32_t t0 = h_tus[tu].tok_start;
-            uint32_t t1 = t0 + h_tus[tu].tok_count;
-            std::vector<std::string> file_asms = asm_extract_file_scope(ts, t0, t1);
+            if (tu_failed[tu]) continue;
+            const std::vector<std::string>& file_asms = tu_file_asms[tu];
             if (file_asms.empty() && tu_asm_sites[tu].empty()) continue;
 
             std::string asm_src;
             std::string aerr;
             if (!asm_build_tu_source(ts, file_asms, tu_asm_sites[tu], opts.emit_elf64, asm_src, aerr)) {
+                if (best_effort) {
+                    fprintf(stderr, "  [asm build fail] TU %u: %s\n", tu, aerr.c_str());
+                    tu_failed[tu] = 1u;
+                    out_macho.failed_tus[tu] = 1u;
+                    continue;
+                }
                 return fail("gpucc: " + aerr);
             }
             std::vector<uint8_t> merged;
             if (!asm_assemble_and_merge_tu(out_macho.obj_ptr(tu), out_macho.obj_size(tu),
                                            asm_src, opts.emit_elf64, tu_localize_syms[tu],
                                            merged, aerr)) {
+                if (best_effort) {
+                    fprintf(stderr, "  [asm merge fail] TU %u: %s\n", tu, aerr.c_str());
+                    tu_failed[tu] = 1u;
+                    out_macho.failed_tus[tu] = 1u;
+                    continue;
+                }
                 return fail("gpucc: " + aerr);
             }
             if (out_macho.override_objs.size() < num_tus) out_macho.override_objs.resize(num_tus);

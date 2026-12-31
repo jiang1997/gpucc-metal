@@ -2133,6 +2133,388 @@ int test_call2(int x) {
     }
 }
 
+static void run_test17_kernel_pillars() {
+    printf("\n=== Test 17: Linux 6.12 ARM64 Kernel Pillars (Custom Sections, AAPCS64 va_list, cleanup, register asm) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+    const bool have_elf_ld = (access("/opt/homebrew/bin/aarch64-elf-ld", X_OK) == 0);
+    const bool have_elf_as = (access("/opt/homebrew/bin/aarch64-elf-as", X_OK) == 0);
+    const bool have_elf_readelf = (access("/opt/homebrew/bin/aarch64-elf-readelf", X_OK) == 0);
+    const bool have_elf_objdump = (access("/opt/homebrew/bin/aarch64-elf-objdump", X_OK) == 0);
+    const bool have_qemu_sys = (access("/opt/homebrew/bin/qemu-system-aarch64", X_OK) == 0);
+
+    // 17a: Native Mach-O test of __attribute__((cleanup(fn))) (incl. scoped_guard for-loop,
+    //      pointer-type __free placement, early return, break, continue, stmt-expr)
+    //      and local register ... asm("xN") explicit register variables (incl. x0, x1, x19).
+    {
+        std::string src_c = dir + "/native_pillars.c";
+        std::string bin = dir + "/native_pillars";
+        check(write_text(src_c, R"C(
+#include <stdint.h>
+
+static int cl_log[64];
+static int cl_n = 0;
+static void rec_int(int *p) { cl_log[cl_n++] = *p; }
+static void rec_ptr(int **pp) { if (*pp) cl_log[cl_n++] = **pp + 100; }
+static void rec_guard(int *p) { cl_log[cl_n++] = *p + 1000; }
+
+static int test_early_return(void) {
+    int a __attribute__((cleanup(rec_int))) = 1;
+    __attribute__((__cleanup__(rec_int))) int b = 2;
+    {
+        int c __attribute__((cleanup(rec_int))) = 3;
+        return a + b + c; // must capture 6 BEFORE cleanups run (3, 2, 1)
+    }
+}
+
+static int test_loops_and_ptr(void) {
+    int a __attribute__((cleanup(rec_int))) = 1;
+    int sum = 0;
+    for (int g __attribute__((cleanup(rec_guard))) = 5, i = 0; i < 4; i++) {
+        int lv __attribute__((cleanup(rec_int))) = 10 + i;
+        if (i == 1) continue;
+        if (i == 2) break;
+        sum += lv;
+    }
+    int v = 77;
+    int * __attribute__((__cleanup__(rec_ptr))) p = &v;
+    (void)p;
+    int se = ({
+        int sv __attribute__((cleanup(rec_int))) = 42;
+        sv + 8;
+    });
+    return sum + se; // 10 + 50 = 60
+}
+
+static uint64_t test_fixed_regs(uint64_t a, uint64_t b) {
+    register uint64_t r0 asm("x0") = a;
+    register uint64_t r1 __asm__("x1") = b;
+    register uint64_t r19 asm("x19") = 1000;
+    asm volatile(
+        "add x0, x0, x1\n\t"
+        "add x0, x0, x19\n\t"
+        "add x19, x19, #7"
+        : "+r"(r0), "+r"(r19)
+        : "r"(r1)
+        : "memory");
+    return r0 * 10000ULL + r19;
+}
+
+int main(void) {
+    cl_n = 0;
+    if (test_early_return() != 6) return 1;
+    if (cl_n != 3 || cl_log[0] != 3 || cl_log[1] != 2 || cl_log[2] != 1) return 2;
+
+    cl_n = 0;
+    if (test_loops_and_ptr() != 60) return 3;
+    // Order: iter0 lv(10), iter1 continue lv(11), iter2 break lv(12), for-init g(1005),
+    //        stmt-expr sv(42), p(177), a(1)
+    if (cl_n != 7 ||
+        cl_log[0] != 10 || cl_log[1] != 11 || cl_log[2] != 12 ||
+        cl_log[3] != 1005 || cl_log[4] != 42 || cl_log[5] != 177 || cl_log[6] != 1) return 4;
+
+    if (test_fixed_regs(42, 58) != 11001007ULL) return 5;
+    return 0;
+}
+)C"), "t17a: write native_pillars.c");
+        CmdResult cr = run_cmd(sh_quote(cli) + " " + sh_quote(src_c) + " -o " + sh_quote(bin) + " 2>&1");
+        check(cr.exit_code == 0, "t17a: compile native_pillars.c: " + cr.output);
+        if (cr.exit_code == 0) {
+            CmdResult rr = run_cmd(sh_quote(bin) + " 2>&1");
+            check(rr.exit_code == 0, "t17a: run native_pillars (cleanup LIFO + register asm): exit=" +
+                  std::to_string(rr.exit_code) + " " + rr.output);
+        }
+    }
+
+    // 17b: -mgeneral-regs-only variadic function emits ZERO FP/SIMD instructions
+    {
+        std::string gro_c = dir + "/gro_va.c";
+        std::string gro_o = dir + "/gro_va.o";
+        check(write_text(gro_c, R"C(
+typedef __builtin_va_list va_list;
+int ksum_gro(int n, ...) {
+    va_list ap;
+    __builtin_va_start(ap, n);
+    int s = 0;
+    for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int);
+    __builtin_va_end(ap);
+    return s;
+}
+)C"), "t17b: write gro_va.c");
+        CmdResult cr = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -nostdinc -mgeneral-regs-only -c " +
+                               sh_quote(gro_c) + " -o " + sh_quote(gro_o) + " 2>&1");
+        check(cr.exit_code == 0, "t17b: compile -mgeneral-regs-only ELF64 object: " + cr.output);
+        if (cr.exit_code == 0 && have_elf_objdump) {
+            CmdResult od = run_cmd("/opt/homebrew/bin/aarch64-elf-objdump -d " + sh_quote(gro_o) + " 2>&1");
+            check(od.exit_code == 0, "t17b: objdump gro_va.o: " + od.output);
+            bool has_fp = false;
+            size_t pos = 0;
+            while (pos < od.output.size()) {
+                size_t eol = od.output.find('\n', pos);
+                std::string line = od.output.substr(pos, (eol == std::string::npos ? od.output.size() : eol) - pos);
+                pos = (eol == std::string::npos) ? od.output.size() : eol + 1;
+                size_t t1 = line.find('\t');
+                if (t1 == std::string::npos) continue;
+                size_t t2 = line.find('\t', t1 + 1);
+                if (t2 == std::string::npos) continue;
+                std::string insn = line.substr(t2 + 1);
+                auto has_fp_reg = [&](char pfx) -> bool {
+                    for (size_t i = 0; i + 1 < insn.size(); i++) {
+                        if (insn[i] == pfx && insn[i + 1] >= '0' && insn[i + 1] <= '9') {
+                            if (i == 0 || insn[i - 1] == '\t' || insn[i - 1] == ' ' || insn[i - 1] == ',') {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                };
+                if (insn.rfind("f", 0) == 0 || insn.find("cvtf") != std::string::npos ||
+                    has_fp_reg('d') || has_fp_reg('q') || has_fp_reg('s') || has_fp_reg('v')) {
+                    has_fp = true;
+                    break;
+                }
+            }
+            check(!has_fp, "t17b: -mgeneral-regs-only variadic prologue emits 0 FP instructions:\n" + od.output);
+        }
+    }
+
+    // 17c: Full QEMU EL1 ARM64 test combining all 4 pillars + cross-Clang AAPCS64 variadic interop!
+    if (have_elf_ld && have_elf_as && have_qemu_sys) {
+        std::string gpu_c = dir + "/q17_gpu.c";
+        std::string clg_c = dir + "/q17_clang.c";
+        std::string gpu_o = dir + "/q17_gpu.o";
+        std::string clg_o = dir + "/q17_clang.o";
+        std::string boot_s = dir + "/q17_boot.S";
+        std::string boot_o = dir + "/q17_boot.o";
+        std::string ld_s = dir + "/q17_link.ld";
+        std::string elf = dir + "/q17.elf";
+
+        // Clang-compiled peer TU (AAPCS64 reference ABI)
+        check(write_text(clg_c, R"C(
+#include <stdarg.h>
+#include <stdint.h>
+
+typedef struct { int64_t a, b, c, d; } Big4;
+
+int64_t clang_vsum_i64(int n, va_list ap) {
+    int64_t s = 0;
+    for (int i = 0; i < n; i++) s += va_arg(ap, int64_t);
+    return s;
+}
+
+int64_t clang_sum_mixed(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int64_t s = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t iv = va_arg(ap, int64_t);
+        double dv = va_arg(ap, double);
+        s += iv + (int64_t)(dv * 10.0);
+    }
+    Big4 b = va_arg(ap, Big4);
+    va_end(ap);
+    return s + b.a + b.b + b.c + b.d;
+}
+
+extern int64_t gpu_sum_mixed(int n, ...);
+extern int64_t gpu_vsum_i64(int n, va_list ap);
+
+int64_t clang_calls_gpu_varargs(void) {
+    Big4 b = { 100, 200, 300, 400 };
+    // 10 pairs -> exceeds x0..x7 AND v0..v7, exercising register save areas + stack spill + indirect Big4!
+    return gpu_sum_mixed(10,
+        (int64_t)1, 0.5,  (int64_t)2, 1.5,  (int64_t)3, 2.5,  (int64_t)4, 3.5,  (int64_t)5, 4.5,
+        (int64_t)6, 5.5,  (int64_t)7, 6.5,  (int64_t)8, 7.5,  (int64_t)9, 8.5,  (int64_t)10, 9.5,
+        b);
+}
+
+int64_t clang_forwards_valist_to_gpu(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int64_t r = gpu_vsum_i64(n, ap);
+    va_end(ap);
+    return r;
+}
+)C"), "t17c: write q17_clang.c");
+
+        // gpucc-metal-compiled kernel TU exercising ALL 4 pillars
+        check(write_text(gpu_c, R"C(
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+typedef __builtin_va_list va_list;
+#define UART0 ((volatile uint32_t *)0x09000000UL)
+
+typedef struct { int64_t a, b, c, d; } Big4;
+typedef int (*initcall_t)(void);
+
+// Pillar 1: Custom ELF64 sections (.init.text, .init.data, concatenated .initcall6.init)
+static int init_val __attribute__((section(".init.data"))) = 40;
+static int __attribute__((section(".init.text"))) my_driver_init(void) {
+    init_val += 2;
+    return init_val;
+}
+static initcall_t __initcall_drv __attribute__((__section__(".initcall" "6" ".init"))) = my_driver_init;
+
+extern initcall_t __initcall_start[];
+extern initcall_t __initcall_end[];
+
+// Pillar 2: AAPCS64 variadic functions (called by both gpucc-metal and Clang)
+int64_t gpu_vsum_i64(int n, va_list ap) {
+    int64_t s = 0;
+    for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int64_t);
+    return s;
+}
+
+int64_t gpu_sum_mixed(int n, ...) {
+    va_list ap, ap2;
+    __builtin_va_start(ap, n);
+    __builtin_va_copy(ap2, ap);
+    int64_t s = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t iv = __builtin_va_arg(ap, int64_t);
+        double dv = __builtin_va_arg(ap, double);
+        s += iv + (int64_t)(dv * 10.0);
+    }
+    Big4 b = __builtin_va_arg(ap, Big4);
+    // Verify va_copy preserved the first arg independently
+    int64_t first = __builtin_va_arg(ap2, int64_t);
+    __builtin_va_end(ap2);
+    __builtin_va_end(ap);
+    return s + b.a + b.b + b.c + b.d + (first == 1 ? 0 : -99999);
+}
+
+extern int64_t clang_vsum_i64(int n, va_list ap);
+extern int64_t clang_sum_mixed(int n, ...);
+extern int64_t clang_calls_gpu_varargs(void);
+extern int64_t clang_forwards_valist_to_gpu(int n, ...);
+
+static int64_t gpu_forwards_valist_to_clang(int n, ...) {
+    va_list ap;
+    __builtin_va_start(ap, n);
+    // Passing va_list by value to Clang must NOT corrupt our local ap (AAPCS64 copy rule!)
+    int64_t r1 = clang_vsum_i64(n, ap);
+    int64_t r2 = gpu_vsum_i64(n, ap);
+    __builtin_va_end(ap);
+    return (r1 == r2) ? r1 : -1;
+}
+
+// Pillar 3: __attribute__((cleanup(fn)))
+static int k_cl_sum = 0;
+static void k_cl_fn(int *p) { k_cl_sum = k_cl_sum * 10 + *p; }
+static int test_k_cleanup(void) {
+    k_cl_sum = 0;
+    for (int g __attribute__((cleanup(k_cl_fn))) = 9, i = 0; i < 2; i++) {
+        int x __attribute__((cleanup(k_cl_fn))) = i + 1;
+        if (i == 1) break;
+    }
+    return k_cl_sum; // 1 (iter 0), 2 (iter 1 break), 9 (for-init g) -> 129
+}
+
+static void kputs(const char *s) { while (*s) *UART0 = (uint32_t)(unsigned char)*s++; }
+
+void kernel_main(void) {
+    int fails = 0;
+    // 1) Run .initcall6.init table via linker script symbols
+    int ic_sum = 0;
+    for (initcall_t *fn = __initcall_start; fn < __initcall_end; fn++) {
+        ic_sum += (*fn)();
+    }
+    if (ic_sum != 42 || init_val != 42) fails |= 1;
+
+    // 2) AAPCS64 variadic: expected = sum(1..10)=55 + sum(5,15..95)=500 + (100+200+300+400)=1000 = 1555
+    Big4 b = { 100, 200, 300, 400 };
+    int64_t g2c = clang_sum_mixed(10,
+        (int64_t)1, 0.5,  (int64_t)2, 1.5,  (int64_t)3, 2.5,  (int64_t)4, 3.5,  (int64_t)5, 4.5,
+        (int64_t)6, 5.5,  (int64_t)7, 6.5,  (int64_t)8, 7.5,  (int64_t)9, 8.5,  (int64_t)10, 9.5,
+        b);
+    if (g2c != 1555) fails |= 2;
+
+    int64_t c2g = clang_calls_gpu_varargs();
+    if (c2g != 1555) fails |= 4;
+
+    int64_t fwd1 = gpu_forwards_valist_to_clang(10,
+        (int64_t)1, (int64_t)2, (int64_t)3, (int64_t)4, (int64_t)5,
+        (int64_t)6, (int64_t)7, (int64_t)8, (int64_t)9, (int64_t)10);
+    if (fwd1 != 55) fails |= 8;
+
+    int64_t fwd2 = clang_forwards_valist_to_gpu(10,
+        (int64_t)10, (int64_t)20, (int64_t)30, (int64_t)40, (int64_t)50,
+        (int64_t)60, (int64_t)70, (int64_t)80, (int64_t)90, (int64_t)100);
+    if (fwd2 != 550) fails |= 16;
+
+    // 3) cleanup attribute
+    if (test_k_cleanup() != 129) fails |= 32;
+
+    if (fails == 0) kputs("QEMU_KERNEL_PILLARS_OK\n");
+    else kputs("QEMU_KERNEL_PILLARS_FAIL\n");
+
+    // 4) Pillar 4: Explicit local register variable PSCI SYSTEM_OFF via hvc #0
+    register uint64_t r0 asm("x0") = 0x84000008ULL;
+    asm volatile("hvc #0" : "+r"(r0) : : "memory");
+}
+)C"), "t17c: write q17_gpu.c");
+
+        // Boot stub enables CPACR_EL1.FPEN (bits 21:20 = 3) so EL1 FP/SIMD variadic tests run cleanly
+        check(write_text(boot_s,
+            ".section .text.boot, \"ax\"\n.globl _start\n_start:\n"
+            "  mov x0, #(3 << 20)\n  msr cpacr_el1, x0\n  isb\n"
+            "  adrp x0, _stack_top\n  add x0, x0, :lo12:_stack_top\n  mov sp, x0\n"
+            "  bl kernel_main\n1: wfi\n  b 1b\n"), "t17c: write q17_boot.S");
+
+        check(write_text(ld_s,
+            "ENTRY(_start)\nSECTIONS {\n  . = 0x40080000;\n"
+            "  .text : { *(.text.boot) *(.text*) *(.init.text) }\n"
+            "  .rodata : ALIGN(16) { *(.rodata*) }\n"
+            "  .initcall : ALIGN(8) {\n"
+            "    __initcall_start = .;\n"
+            "    KEEP(*(.initcall6.init))\n"
+            "    __initcall_end = .;\n"
+            "  }\n"
+            "  .data : ALIGN(16) { *(.data*) *(.init.data) }\n"
+            "  .bss : ALIGN(16) { *(.bss*) *(COMMON) }\n"
+            "  . = ALIGN(16); . += 65536; _stack_top = .;\n}\n"), "t17c: write q17_link.ld");
+
+        CmdResult cg = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -nostdinc -c " +
+                               sh_quote(gpu_c) + " -o " + sh_quote(gpu_o) + " 2>&1");
+        check(cg.exit_code == 0, "t17c: compile q17_gpu.c: " + cg.output);
+        if (cg.exit_code == 0 && have_elf_readelf) {
+            CmdResult rs = run_cmd("/opt/homebrew/bin/aarch64-elf-readelf -SW " + sh_quote(gpu_o) + " 2>&1");
+            check(rs.output.find(".init.text") != std::string::npos &&
+                  rs.output.find(".init.data") != std::string::npos &&
+                  rs.output.find(".initcall6.init") != std::string::npos,
+                  "t17c: readelf verifies custom sections .init.text/.init.data/.initcall6.init: " + rs.output);
+        }
+
+        CmdResult cc = run_cmd("/usr/bin/clang --target=aarch64-linux-gnu -ffreestanding -mstrict-align -O0 -c " +
+                               sh_quote(clg_c) + " -o " + sh_quote(clg_o) + " 2>&1");
+        check(cc.exit_code == 0, "t17c: compile q17_clang.c with Apple Clang --target=aarch64-linux-gnu: " + cc.output);
+
+        CmdResult ca = run_cmd("/opt/homebrew/bin/aarch64-elf-as " + sh_quote(boot_s) + " -o " + sh_quote(boot_o) + " 2>&1");
+        check(ca.exit_code == 0, "t17c: assemble q17_boot.S: " + ca.output);
+
+        if (cg.exit_code == 0 && cc.exit_code == 0 && ca.exit_code == 0) {
+            CmdResult lk = run_cmd("/opt/homebrew/bin/aarch64-elf-ld -T " + sh_quote(ld_s) + " " +
+                                   sh_quote(boot_o) + " " + sh_quote(gpu_o) + " " + sh_quote(clg_o) +
+                                   " -o " + sh_quote(elf) + " 2>&1");
+            check(lk.exit_code == 0, "t17c: link QEMU kernel with custom initcall sections + cross-Clang objects: " + lk.output);
+            if (lk.exit_code == 0) {
+                CmdResult qr = run_cmd("python3 -c 'import subprocess,sys; p=subprocess.run(sys.argv[1:],timeout=15); sys.exit(p.returncode)' "
+                                       "/opt/homebrew/bin/qemu-system-aarch64 -M virt -cpu cortex-a72 -m 128M -nographic -kernel " +
+                                       sh_quote(elf) + " 2>&1");
+                check(qr.exit_code == 0, "t17c: QEMU exit 0 (PSCI hvc via register asm(\"x0\")): " + qr.output);
+                check(qr.output.find("QEMU_KERNEL_PILLARS_OK") != std::string::npos,
+                      "t17c: QEMU output QEMU_KERNEL_PILLARS_OK: " + qr.output);
+            }
+        }
+    }
+
+    if (g_fail == fails_before) {
+        printf("  Test 17: PASS (ELF64 custom sections + AAPCS64 va_list/cross-Clang + -mgeneral-regs-only + cleanup + register asm)\n");
+    }
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -2165,6 +2547,7 @@ int main(int argc, char** argv) {
     run_test14_sqlite3_regressions();
     run_test15_kernel_features();
     run_test16_elf64_and_inline_asm();
+    run_test17_kernel_pillars();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

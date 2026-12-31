@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <filesystem>
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -72,6 +73,8 @@ int main(int argc, char** argv) {
     bool emit_elf64 = false;
     bool pic = false;
     bool nostdinc = false;
+    bool general_regs_only = false;
+    bool outdir_tree = false;
     std::string outdir;
     std::vector<std::string> user_inc;
     std::vector<std::string> defines;
@@ -89,10 +92,12 @@ int main(int argc, char** argv) {
         if (a == "-melf64" || a == "--target=aarch64-elf" || a == "--target=aarch64-linux-gnu" ||
             a == "--target=aarch64-none-elf") { emit_elf64 = true; continue; }
         if (a == "-nostdinc") { nostdinc = true; continue; }
+        if (a == "-mgeneral-regs-only") { general_regs_only = true; continue; }
         if (a == "--outdir") {
             if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: --outdir requires an argument\n"); return 1; }
             outdir = argv[++i]; continue;
         }
+        if (a == "--outdir-tree") { outdir_tree = true; continue; }
         if (a == "-T") {
             if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: -T requires an argument\n"); return 1; }
             link_args.push_back("-T");
@@ -105,7 +110,7 @@ int main(int argc, char** argv) {
         if (a == "-mno-sse" || a == "-mno-mmx" || a == "-mno-red-zone" ||
             a == "-fno-strict-aliasing" || a == "-fwrapv" || a == "-fno-common" ||
             a == "-fno-pie" || a == "-fPIC" || a == "-fpic" || a == "-pipe" ||
-            a == "-ffreestanding" || a == "-mgeneral-regs-only" || a == "-mstrict-align" ||
+            a == "-ffreestanding" || a == "-mstrict-align" ||
             a == "-g" || a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" ||
             a.rfind("-std=", 0) == 0 || a.rfind("-fno-", 0) == 0 ||
             a.rfind("-mcmodel=", 0) == 0 || a.rfind("-march=", 0) == 0 ||
@@ -152,6 +157,7 @@ int main(int argc, char** argv) {
     opts.emit_elf64 = emit_elf64;
     opts.pic = pic;
     opts.nostdinc = nostdinc;
+    opts.general_regs_only = general_regs_only;
     opts.include_dirs = user_inc;
     if (!nostdinc) {
         if (!emit_elf64) opts.include_dirs.push_back(std::string(METAL_SRC_DIR) + "/include_darwin");
@@ -168,9 +174,24 @@ int main(int argc, char** argv) {
 
     double link_ms = 0.0;
     if (compile_only) {
+        uint32_t written = 0u, skipped = 0u;
         for (uint32_t t = 0; t < macho.num_tus; t++) {
+            if (t < macho.failed_tus.size() && macho.failed_tus[t]) {
+                skipped++;
+                continue;
+            }
             std::string outp;
-            if (!outdir.empty()) outp = outdir + "/" + base_object_name(inputs[t]);
+            if (!outdir.empty() && outdir_tree) {
+                std::string rel = inputs[t];
+                while (rel.rfind("./", 0) == 0) rel = rel.substr(2);
+                while (!rel.empty() && rel[0] == '/') rel = rel.substr(1);
+                size_t dot = rel.find_last_of('.');
+                if (dot != std::string::npos) rel = rel.substr(0, dot) + ".o";
+                else rel += ".o";
+                outp = outdir + "/" + rel;
+                std::error_code ec;
+                std::filesystem::create_directories(std::filesystem::path(outp).parent_path(), ec);
+            } else if (!outdir.empty()) outp = outdir + "/" + base_object_name(inputs[t]);
             else if (!out_path.empty() && macho.num_tus == 1u) outp = out_path;
             else if (!out_path.empty()) outp = out_path + "." + std::to_string(t) + ".o";
             else outp = base_object_name(inputs[t]);
@@ -178,6 +199,11 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "gpucc-metal: failed to write %s\n", outp.c_str());
                 return 1;
             }
+            written++;
+        }
+        if (skipped > 0u) {
+            fprintf(stderr, "[BEST_EFFORT] wrote %u / %u objects (%u failed)\n",
+                    written, macho.num_tus, skipped);
         }
     } else {
         std::vector<std::string> temps;

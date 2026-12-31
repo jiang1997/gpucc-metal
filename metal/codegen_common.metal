@@ -148,7 +148,9 @@ struct CgAsmOp {
     uchar  tied_to;
     uchar  earlyclobber;
     uchar  arg_slot;
-    uint   _pad;
+    char   fixed_reg;
+    uchar  _pad0;
+    ushort _pad1;
 };
 static_assert(sizeof(CgAsmOp) == 32, "CgAsmOp layout mismatch");
 

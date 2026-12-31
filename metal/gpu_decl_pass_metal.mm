@@ -264,9 +264,14 @@ bool run_gpu_decl_pass_metal(
         if (out_gpu_ms) *out_gpu_ms = gpu_ms;
     }
 
-    const DeclTuSlice* hs = out.tu_slices.ptr<DeclTuSlice>();
+    DeclTuSlice* hs = out.tu_slices.ptr<DeclTuSlice>();
+    bool verbose_err = (getenv("GPUCC_VERBOSE_ERRORS") != nullptr);
+    bool best_effort = (getenv("GPUCC_BEST_EFFORT") != nullptr);
+    std::string first_err;
+    uint32_t fail_tus = 0u;
     for (uint32_t t = 0; t < num_tus; t++) {
         if (hs[t].error_code != 0 || hs[t].overflow_flags != 0u) {
+            fail_tus++;
             char buf[384];
             char tokbuf[80];
             tokbuf[0] = '\0';
@@ -283,7 +288,45 @@ bool run_gpu_decl_pass_metal(
             snprintf(buf, sizeof(buf),
                      "decl pass TU %u failed: error_code=%d error_tok=%u overflow_flags=0x%x tok='%s'",
                      t, hs[t].error_code, hs[t].error_tok, hs[t].overflow_flags, tokbuf);
+            if (first_err.empty()) first_err = buf;
+            if (verbose_err || best_effort) {
+                std::string ctx;
+                if (hs[t].error_tok < ts.total_tokens && ts.d_off && ts.d_len && ts.src_buf) {
+                    const char* sb = (const char*)[ts.src_buf contents];
+                    uint32_t slen = (uint32_t)[ts.src_buf length];
+                    uint32_t lo = (hs[t].error_tok >= 8u) ? (hs[t].error_tok - 8u) : 0u;
+                    uint32_t hi = (hs[t].error_tok + 9u < ts.total_tokens) ? (hs[t].error_tok + 9u) : ts.total_tokens;
+                    for (uint32_t ti = lo; ti < hi; ti++) {
+                        if (ti == hs[t].error_tok) ctx += " >>>";
+                        uint32_t to = ts.d_off[ti], tl = ts.d_len[ti];
+                        if (tl > 32u) tl = 32u;
+                        if (to + tl <= slen) ctx.append(sb + to, tl);
+                        ctx += (ti == hs[t].error_tok) ? "<<< " : " ";
+                    }
+                }
+                fprintf(stderr, "  [decl fail] %s | ctx: %s\n", buf, ctx.c_str());
+                if (best_effort) {
+                    hs[t].num_func_jobs = 0u;
+                    hs[t].num_syms = 0u;
+                    hs[t].rodata_size = 0u;
+                    hs[t].data_size = 0u;
+                    hs[t].num_data_relocs = 0u;
+                }
+                continue;
+            }
             if (out_error) *out_error = buf;
+            out.reset_for_reuse();
+            if (out_wall_ms) {
+                auto t1 = std::chrono::high_resolution_clock::now();
+                *out_wall_ms = std::chrono::duration<double, std::milli>(t1 - t_wall0).count();
+            }
+            return false;
+        }
+    }
+    if (fail_tus > 0u) {
+        fprintf(stderr, "  Total decl TUs: %u, passed: %u, failed: %u\n", num_tus, num_tus - fail_tus, fail_tus);
+        if (!best_effort) {
+            if (out_error) *out_error = first_err;
             out.reset_for_reuse();
             if (out_wall_ms) {
                 auto t1 = std::chrono::high_resolution_clock::now();
@@ -338,7 +381,8 @@ std::vector<uint32_t> export_decl_tu_to_arm64_builder(
     const MetalTokenStreamSoA& ts,
     GpuArm64Builder& builder,
     uint32_t* out_bss_size,
-    bool emit_elf64)
+    bool emit_elf64,
+    const uint8_t* emitted_text_sym_mask)
 {
     std::vector<uint32_t> map;
     if (tu >= out.num_tus) return map;
@@ -350,6 +394,13 @@ std::vector<uint32_t> export_decl_tu_to_arm64_builder(
     for (uint32_t i = 0; i < sl.num_syms; i++) {
         const SymRec& s = syms[i];
         if (s.kind == SYM_TYPEDEF || s.kind == SYM_ENUMVAL || s.kind == SYM_TAG) continue;
+        if (s.kind == SYM_VAR && s.linkage == LINK_LOCAL && s.section == SEC_UNDEF && s.is_defined == 0u) {
+            continue; // Global explicit register variable (e.g. asm("sp")) has no object symbol.
+        }
+        if (emitted_text_sym_mask && s.section == SEC_TEXT && s.linkage == LINK_STATIC &&
+            s.is_alias == 0u && emitted_text_sym_mask[i] == 0u) {
+            continue;
+        }
         std::string name;
         if (s.asm_name_len != 0u && s.is_alias == 0u) {
             name.assign(ts.d_src + s.asm_name_off, (size_t)s.asm_name_len);

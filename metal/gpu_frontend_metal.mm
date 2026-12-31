@@ -68,4 +68,10 @@ void gpu_run_frontend_metal(
 
     auto t_wall1 = std::chrono::high_resolution_clock::now();
     prof.total_wall_ms = std::chrono::duration<double, std::milli>(t_wall1 - t_wall0).count();
+    if (getenv("GPUCC_PP_TRACE")) {
+        fprintf(stderr, "  [frontend trace] p0=%.1fms p1=%.1fms p2=%.1fms dfa=%.1fms tok=%.1fms idx=%.1fms | chunks=%u pp_bytes=%u tokens=%u\n",
+                prof.pp_pass0_ms, prof.pp_pass1_ms, prof.pp_pass2_ms,
+                prof.lex_dfa_ms, prof.lex_tok_ms, prof.struct_idx_ms,
+                prof.total_chunks, prof.total_pp_bytes, prof.total_tokens);
+    }
 }

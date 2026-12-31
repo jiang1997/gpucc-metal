@@ -240,6 +240,8 @@ struct MetalMachoOutput {
 
     // Optional per-TU merged object bytes (populated only when a TU uses inline/file-scope asm).
     std::vector<std::vector<uint8_t>> override_objs;
+    // Optional per-TU failure mask (populated only when GPUCC_BEST_EFFORT is enabled).
+    std::vector<uint8_t> failed_tus;
 
     const uint8_t* obj_ptr(uint32_t tu) const {
         if (tu < (uint32_t)override_objs.size() && !override_objs[tu].empty()) {

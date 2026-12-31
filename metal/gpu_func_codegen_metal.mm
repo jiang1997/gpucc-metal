@@ -4,6 +4,8 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 
@@ -83,7 +85,73 @@ bool run_gpu_func_codegen_metal(
         out.tu_job_start[t] = (uint32_t)jobs.size();
         const DeclTuSlice& dsl = decl.slice(t);
         const FuncJob* tjobs = decl.tu_jobs(t);
+        const SymRec* tsy = decl.tu_syms(t);
+        const uint8_t* tsynth = decl.tu_synth(t);
+        const DeclDataReloc* tdrel = decl.tu_drelocs(t);
+
+        // Reachability pruning of unreferenced `static inline` functions.
+        std::vector<uint8_t> live(dsl.num_func_jobs, 1u);
+        uint32_t num_si = 0u;
         for (uint32_t j = 0u; j < dsl.num_func_jobs; j++) {
+            if (tjobs[j].linkage == LINK_STATIC && tjobs[j].is_inline != 0u) num_si++;
+        }
+        if (num_si > 0u) {
+            live.assign(dsl.num_func_jobs, 0u);
+            std::unordered_map<std::string_view, uint32_t> si_by_name;
+            si_by_name.reserve((size_t)num_si * 2u);
+            std::vector<uint32_t> sym_to_job(dsl.num_syms, UINT32_MAX);
+            std::vector<uint32_t> bfs;
+            bfs.reserve(dsl.num_func_jobs);
+            for (uint32_t j = 0u; j < dsl.num_func_jobs; j++) {
+                uint32_t si = tjobs[j].sym_idx;
+                if (si < dsl.num_syms) sym_to_job[si] = j;
+                if (tjobs[j].linkage == LINK_STATIC && tjobs[j].is_inline != 0u) {
+                    if (si < dsl.num_syms) {
+                        const SymRec& sr = tsy[si];
+                        const char* np = sr.is_synth_name ? (const char*)(tsynth + sr.name_off)
+                                                          : (ts.d_src + sr.name_off);
+                        si_by_name[std::string_view(np, sr.name_len)] = j;
+                    }
+                } else {
+                    live[j] = 1u;
+                    bfs.push_back(j);
+                }
+            }
+            for (uint32_t r = 0u; r < dsl.num_data_relocs; r++) {
+                uint32_t si = tdrel[r].sym_idx;
+                if (si < dsl.num_syms && sym_to_job[si] != UINT32_MAX) {
+                    uint32_t tj = sym_to_job[si];
+                    if (!live[tj]) { live[tj] = 1u; bfs.push_back(tj); }
+                }
+            }
+            for (uint32_t si = 0u; si < dsl.num_syms; si++) {
+                if (tsy[si].is_alias != 0u && tsy[si].asm_name_len != 0u) {
+                    std::string_view tgt(ts.d_src + tsy[si].asm_name_off, tsy[si].asm_name_len);
+                    auto it = si_by_name.find(tgt);
+                    if (it != si_by_name.end() && !live[it->second]) {
+                        live[it->second] = 1u;
+                        bfs.push_back(it->second);
+                    }
+                }
+            }
+            for (size_t qh = 0; qh < bfs.size(); qh++) {
+                const FuncJob& cur = tjobs[bfs[qh]];
+                uint32_t bs = cur.body_start, be = cur.body_end;
+                if (be >= ts.total_tokens) be = ts.total_tokens ? (ts.total_tokens - 1u) : 0u;
+                for (uint32_t ti = bs; ti <= be; ti++) {
+                    if (ts.d_kind[ti] != TK_IDENT) continue;
+                    std::string_view nm(ts.d_src + ts.d_off[ti], ts.d_len[ti]);
+                    auto it = si_by_name.find(nm);
+                    if (it != si_by_name.end() && !live[it->second]) {
+                        live[it->second] = 1u;
+                        bfs.push_back(it->second);
+                    }
+                }
+            }
+        }
+
+        for (uint32_t j = 0u; j < dsl.num_func_jobs; j++) {
+            if (!live[j]) continue;
             FuncJob fj = tjobs[j];
             if (fj.body_end >= ts.total_tokens || fj.body_start >= fj.body_end) {
                 return fail("codegen: invalid function body token range");
@@ -254,6 +322,7 @@ bool run_gpu_func_codegen_metal(
     // Validate per-job outputs + report first error (and optional verbose summary).
     const CgJobSlice* hs = out.jobs();
     bool verbose_err = (getenv("GPUCC_VERBOSE_ERRORS") != nullptr);
+    bool best_effort = (getenv("GPUCC_BEST_EFFORT") != nullptr);
     uint32_t fail_count = 0u;
     std::string first_err;
     for (uint32_t i = 0u; i < num_jobs; i++) {
@@ -277,7 +346,7 @@ bool run_gpu_func_codegen_metal(
                 }
             }
             std::string ctx;
-            if (verbose_err && s.error_tok < ts.total_tokens) {
+            if ((verbose_err || best_effort) && s.error_tok < ts.total_tokens) {
                 uint32_t lo = (s.error_tok >= 4u) ? (s.error_tok - 4u) : 0u;
                 uint32_t hi = (s.error_tok + 5u < ts.total_tokens) ? (s.error_tok + 5u) : ts.total_tokens;
                 for (uint32_t ti = lo; ti < hi; ti++) {
@@ -293,9 +362,9 @@ bool run_gpu_func_codegen_metal(
                      "codegen TU %u job %u failed: error_code=%d error_tok=%u overflow=0x%x tok='%s'",
                      s.tu_id, s.job_idx_in_tu, s.error_code, s.error_tok, s.overflow_flags, tokbuf);
             if (first_err.empty()) first_err = buf;
-            if (verbose_err) {
-                if (fail_count <= 25u) {
-                    fprintf(stderr, "  [%u] %s | ctx: %s\n", fail_count, buf, ctx.c_str());
+            if (verbose_err || best_effort) {
+                if (fail_count <= 80u) {
+                    fprintf(stderr, "  [cg fail %u] %s | ctx: %s\n", fail_count, buf, ctx.c_str());
                 }
             } else {
                 return fail(buf);
@@ -305,7 +374,7 @@ bool run_gpu_func_codegen_metal(
     if (fail_count > 0u) {
         fprintf(stderr, "  Total codegen jobs: %u, passed: %u, failed: %u\n",
                 num_jobs, num_jobs - fail_count, fail_count);
-        return fail(first_err.c_str());
+        if (!best_effort) return fail(first_err.c_str());
     }
 
     if (out_wall_ms) {

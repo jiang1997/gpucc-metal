@@ -195,6 +195,8 @@ enum A64IrOpcode : uint8_t {
     A64_IR_CLZ64,        // clz x_r1, x_r2
     A64_IR_RBIT32,       // rbit w_r1, w_r2
     A64_IR_RBIT64,       // rbit x_r1, x_r2
+    A64_IR_ADR_LBL,      // adr x_r1, label (aux = label_id)
+    A64_IR_BR,           // br x_r1
     A64_IR_COUNT
 };
 

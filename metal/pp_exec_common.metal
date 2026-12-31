@@ -294,7 +294,7 @@ inline bool pp_is_comma_tok(thread PpExecState& st, PpTok t) {
 // ============================================================
 inline uint pp_arena_alloc(thread PpExecState& st, uint n) {
     if (st.arena_used + n > st.arena_cap) {
-        st.overflow |= PP_EXEC_OVF_SCRATCH;
+        st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 8);
         return 0xFFFFFFFFu;
     }
     uint o = st.arena_used;
@@ -304,7 +304,7 @@ inline uint pp_arena_alloc(thread PpExecState& st, uint n) {
 
 inline bool pp_append_tok(thread PpExecState& st, PpTok t) {
     if (st.tok_used >= st.tok_cap) {
-        st.overflow |= PP_EXEC_OVF_SCRATCH;
+        st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 9);
         return false;
     }
     st.tok[st.tok_used++] = t;
@@ -394,7 +394,7 @@ inline bool pp_hide_contains(device const PpHideNode* pool, ushort head, uint h3
 inline ushort pp_hide_add(thread PpExecState& st, ushort head, uint h32) {
     if (pp_hide_contains(st.hide, head, h32)) return head;
     if (st.hide_used >= st.hide_cap || st.hide_used >= 0xFFFEu) {
-        st.overflow |= PP_EXEC_OVF_SCRATCH;
+        st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 10);
         return head;
     }
     ushort idx = (ushort)st.hide_used++;
@@ -684,7 +684,7 @@ inline bool pp_push_frame(thread PpExecState& st, uchar kind, uchar base,
                           uint op, uint sel, uint aux)
 {
     if (st.frame_sp >= st.frame_cap) {
-        st.overflow |= PP_EXEC_OVF_SCRATCH;
+        st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 11);
         return false;
     }
     uint i = st.frame_sp++;
@@ -718,6 +718,26 @@ inline void pp_unget_token(thread PpExecState& st, PpTok t, ushort hide) {
     st.pend_valid = 1u;
 }
 
+inline void pp_reclaim_pools(thread PpExecState& st) {
+    if (st.tok_used < 512u && st.hide_used < 512u) return;
+    if (st.cap_depth != 0u || st.inv_sp != 0u || st.arg_sp != 0u || st.pend_valid != 0u) return;
+    uint max_tok = 0u;
+    uint max_h = 0u;
+    for (uint fi = 0u; fi < st.frame_sp; fi++) {
+        if (st.frames[fi].kind == (uchar)PF_TOK_M && st.frames[fi].end > max_tok) {
+            max_tok = st.frames[fi].end;
+        }
+        ushort hh = st.frames[fi].hide_head;
+        if (hh != (ushort)PP_HIDE_EMPTY_M && (uint)hh + 1u > max_h) max_h = (uint)hh + 1u;
+    }
+    if (max_tok < st.tok_used) st.tok_used = max_tok;
+    for (uint ti = 0u; ti < st.tok_used; ti++) {
+        ushort hh = st.tok[ti].hide_head;
+        if (hh != (ushort)PP_HIDE_EMPTY_M && (uint)hh + 1u > max_h) max_h = (uint)hh + 1u;
+    }
+    if (max_h < st.hide_used) st.hide_used = max_h;
+}
+
 PP_NOINLINE inline bool pp_pop_next_token(thread PpExecState& st, PpTok& out, ushort& out_hide) {
     if (st.pend_valid) {
         st.pend_valid = 0u;
@@ -732,7 +752,10 @@ PP_NOINLINE inline bool pp_pop_next_token(thread PpExecState& st, PpTok& out, us
         if (kind == (uchar)PF_TOK_M) {
             uint p = st.frames[idx].pos;
             uint e = st.frames[idx].end;
-            if (p >= e) { st.frame_sp--; continue; }
+            if (p >= e) {
+                st.frame_sp--;
+                continue;
+            }
             PpTok t = st.tok[p];
             st.frames[idx].pos = p + 1u;
             out = t;
@@ -839,7 +862,7 @@ inline void pp_emit_tok(thread PpExecState& st, PpTok t, ushort base_hide) {
     if (t.kind == PP_TOK_PLACEMARKER_M) return;
     if (st.cap_depth > 0u) {
         if (st.cap_used >= st.cap_cap) {
-            st.overflow |= PP_EXEC_OVF_SCRATCH;
+            st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 14);
             return;
         }
         PpTok c = t;
@@ -852,7 +875,7 @@ inline void pp_emit_tok(thread PpExecState& st, PpTok t, ushort base_hide) {
         device const uchar* p = pp_tok_text(st, t);
         uint len = t.len;
         if (st.out_used + len + 1u > st.out_cap) {
-            st.overflow |= PP_EXEC_OVF_SCRATCH;
+            st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 15);
             return;
         }
         for (uint i = 0; i < len; i++) st.out[st.out_used++] = p[i];
@@ -890,7 +913,7 @@ PP_NOINLINE inline int pp_param_index(thread PpExecState& st, VfsMacroDef def, P
 
 inline void pp_append_arg_range(thread PpExecState& st, uint start, uint cnt) {
     for (uint i = 0; i < cnt; i++) {
-        if (st.tok_used >= st.tok_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH; return; }
+        if (st.tok_used >= st.tok_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 16); return; }
         PpTok t = st.tok[start + i];
         st.tok[st.tok_used++] = t;
     }
@@ -912,28 +935,36 @@ inline void pp_append_arg(thread PpExecState& st, PpInv inv, uint p, bool use_ex
 PP_NOINLINE inline bool pp_make_stringified(thread PpExecState& st, PpInv inv, uint p, PpTok& out, bool space_before) {
     PpArg ae = st.args[inv.arg_base + p];
     uint need = 2u;
+    bool prev_alnum = false;
     for (uint i = 0; i < ae.raw_cnt; i++) {
         PpTok t = st.tok[ae.raw_start + i];
-        if (i > 0u && pp_tok_src_is_space(t)) need += 1u;
+        bool cur_alnum = (t.kind == (uchar)PT_IDENT_M || t.kind == (uchar)PT_NUM_M);
+        if (i > 0u && (pp_tok_src_is_space(t) || (prev_alnum && cur_alnum))) need += 1u;
+        bool esc_tok = (t.kind == (uchar)PT_STR_M || t.kind == (uchar)PT_CHR_M);
         device const uchar* p2 = pp_tok_text(st, t);
         for (uint k = 0; k < t.len; k++) {
             uchar ch = p2[k];
-            need += (ch == '\\' || ch == '"') ? 2u : 1u;
+            need += (esc_tok && (ch == '\\' || ch == '"')) ? 2u : 1u;
         }
+        prev_alnum = cur_alnum;
     }
     uint o = pp_arena_alloc(st, need);
     if (o == 0xFFFFFFFFu) return false;
     uint q = o;
     st.arena[q++] = '"';
+    prev_alnum = false;
     for (uint i = 0; i < ae.raw_cnt; i++) {
         PpTok t = st.tok[ae.raw_start + i];
-        if (i > 0u && pp_tok_src_is_space(t)) st.arena[q++] = ' ';
+        bool cur_alnum = (t.kind == (uchar)PT_IDENT_M || t.kind == (uchar)PT_NUM_M);
+        if (i > 0u && (pp_tok_src_is_space(t) || (prev_alnum && cur_alnum))) st.arena[q++] = ' ';
+        bool esc_tok = (t.kind == (uchar)PT_STR_M || t.kind == (uchar)PT_CHR_M);
         device const uchar* p2 = pp_tok_text(st, t);
         for (uint k = 0; k < t.len; k++) {
             uchar ch = p2[k];
-            if (ch == '\\' || ch == '"') { st.arena[q++] = '\\'; st.arena[q++] = ch; }
+            if (esc_tok && (ch == '\\' || ch == '"')) { st.arena[q++] = '\\'; st.arena[q++] = ch; }
             else st.arena[q++] = ch;
         }
+        prev_alnum = cur_alnum;
     }
     st.arena[q++] = '"';
     out.off = o;
@@ -1179,11 +1210,15 @@ PP_NOINLINE inline void pp_build_substitution_and_push(thread PpExecState& st, u
                     if (ae.raw_cnt == 0u) {
                         if (!pp_append_tok(st, pm)) { aborted = true; break; }
                     } else {
+                        uint before = st.tok_used;
                         pp_append_arg_range(st, ae.raw_start, ae.raw_cnt);
+                        if (st.tok_used > before && (bt.meta & 1u) != 0u) st.tok[before].meta |= 1u;
                     }
                 } else {
                     bool use_exp = ((inv.need_mask >> pidx) & 1UL) != 0UL;
+                    uint before = st.tok_used;
                     pp_append_arg(st, inv, pidx, use_exp);
+                    if (st.tok_used > before && (bt.meta & 1u) != 0u) st.tok[before].meta |= 1u;
                 }
                 j++;
                 continue;
@@ -1227,7 +1262,7 @@ PP_NOINLINE inline void pp_cont_expand_args(thread PpExecState& st, uint inv_idx
         inv.next_arg = p + 1u;
         inv.done_mask |= bit;
         st.invs[inv_idx] = inv;
-        if (st.cap_depth >= st.caps_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH; return; }
+        if (st.cap_depth >= st.caps_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 17); return; }
         st.caps[st.cap_depth] = st.cap_used;
         st.cap_depth++;
         if (!pp_push_cont(st, (uint)OP_ARG_DONE_M, inv_idx, p, (ushort)PP_HIDE_EMPTY_M)) return;
@@ -1243,7 +1278,7 @@ PP_NOINLINE inline void pp_cont_arg_done(thread PpExecState& st, uint inv_idx, u
     uint start = st.caps[st.cap_depth - 1u];
     uint cnt = st.cap_used - start;
     if (st.tok_used + cnt > st.tok_cap) {
-        st.overflow |= PP_EXEC_OVF_SCRATCH;
+        st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 18);
         st.cap_depth--;
         st.cap_used = start;
         return;
@@ -1286,9 +1321,9 @@ PP_NOINLINE inline bool pp_collect_and_start_call(thread PpExecState& st, PpTok 
     uint total_slots = named + (is_var ? 1u : 0u);
     if (total_slots > 64u) { st.err = 1u; return false; }
 
-    if (st.inv_sp >= st.inv_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH; return false; }
+    if (st.inv_sp >= st.inv_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 12); return false; }
     uint inv_idx = st.inv_sp;
-    if (st.arg_sp + total_slots > st.arg_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH; return false; }
+    if (st.arg_sp + total_slots > st.arg_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 13); return false; }
     uint arg_base = st.arg_sp;
     st.arg_sp += total_slots;
     for (uint i = 0; i < total_slots; i++) {
@@ -1325,7 +1360,7 @@ PP_NOINLINE inline bool pp_collect_and_start_call(thread PpExecState& st, PpTok 
                 if (cur_arg < total_slots) {
                     PpTok cm = tk;
                     cm.hide_head = pp_eff_hide(st, tk.hide_head, fh);
-                    if (st.tok_used >= st.tok_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH; return false; }
+                    if (st.tok_used >= st.tok_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 19); return false; }
                     st.tok[st.tok_used++] = cm;
                     cur_cnt++;
                 }
@@ -1343,7 +1378,7 @@ PP_NOINLINE inline bool pp_collect_and_start_call(thread PpExecState& st, PpTok 
         }
         // Append token to current argument range (merge frame hide).
         tk.hide_head = pp_eff_hide(st, tk.hide_head, fh);
-        if (st.tok_used >= st.tok_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH; return false; }
+        if (st.tok_used >= st.tok_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 20); return false; }
         st.tok[st.tok_used++] = tk;
         if (cur_arg < total_slots) cur_cnt++;
     }
@@ -1469,7 +1504,7 @@ PP_NOINLINE inline void pp_process_token(thread PpExecState& st, PpTok t, ushort
                     // VMD_SIMPLE_LIT fast path: body has no identifiers and no '#'
                     // outside strings/chars, so no rescan is needed.
                     if (st.out_used + def.body_len + 1u > st.out_cap) {
-                        st.overflow |= PP_EXEC_OVF_SCRATCH;
+                        st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 21);
                         return;
                     }
                     for (uint k = 0; k < def.body_len; k++) {
@@ -1553,6 +1588,7 @@ PP_NOINLINE inline void pp_run_expander(thread PpExecState& st) {
             pp_handle_cont(st);
             continue;
         }
+        pp_reclaim_pools(st);
         PpTok t; ushort fh;
         if (!pp_pop_next_token(st, t, fh)) continue;
         pp_process_token(st, t, fh);

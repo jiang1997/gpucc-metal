@@ -237,6 +237,8 @@ static bool a64v_validate_input(const GpuArm64Input& in, uint64_t num_ops,
                             return fail("BL_SYM symbol outside owning TU");
                         break;
                     case A64_IR_BLR:
+                    case A64_IR_BR:
+                    case A64_IR_ADR_LBL:
                         if (a64v_is_sp(o.r1))
                             return fail("SP used as BLR register");
                         break;
@@ -486,6 +488,7 @@ static bool a64v_validate_input(const GpuArm64Input& in, uint64_t num_ops,
                 switch ((A64IrOpcode)o.op) {
                     case A64_IR_B:
                     case A64_IR_B_COND:
+                    case A64_IR_ADR_LBL:
                     case A64_IR_CBZ64:
                     case A64_IR_CBNZ64:
                     case A64_IR_CBZ32:

@@ -175,6 +175,8 @@ enum A64IrOpcode : uchar {
     A64_IR_CLZ64,
     A64_IR_RBIT32,
     A64_IR_RBIT64,
+    A64_IR_ADR_LBL,
+    A64_IR_BR,
     A64_IR_COUNT
 };
 

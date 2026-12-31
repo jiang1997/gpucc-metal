@@ -27,7 +27,7 @@ static const PpRegionCaps PP1_BASE_CAPS = {
     1024u, 512u, 4096u, 512u, 64u, 16u, 128u, 16u, 16u, 4096u
 };
 static const PpRegionCaps PP2_BASE_CAPS = {
-    1024u, 256u, 2048u, 1024u, 64u, 16u, 64u, 8192u, 16u, 16u
+    2048u, 512u, 4096u, 1024u, 64u, 32u, 128u, 16384u, 32u, 16u
 };
 
 static PpRegionCaps scale_caps(const PpRegionCaps& b, uint32_t scale) {
@@ -107,7 +107,7 @@ struct GpuPpExecCacheMetal {
     MetalBuffer tu_vers, tu_htab, tu_bloom, tu_state;
     MetalBuffer raw_chunks, visited, tu_nchunks, tu_chunk_off, chunks;
     MetalBuffer p1_scratch;
-    MetalBuffer out_len, out_off, stage_off, stage, ctrl, p2_scratch;
+    MetalBuffer out_len, out_off, stage_off, stage, ctrl, p2_scratch, stitched_slab;
 
     // Adaptive hints learned from overflow retries (shared across calls).
     uint32_t hint_max_vers = 1024u;
@@ -330,9 +330,121 @@ static void run_gpu_preprocessor_impl(
             }
         }
 
+        // Stitch consecutive same-TU chunks when a function-like macro invocation
+        // spans #if/#ifdef/#endif directives (e.g. Linux struct_group() in skbuff.h).
+        id<MTLBuffer> pass2_slab = vfs.slab.buf;
+        if (total_chunks > 1u) {
+            PpChunk* ch = C.chunks.ptr<PpChunk>();
+            const uint8_t* slab_bytes = (const uint8_t*)[vfs.slab.buf contents];
+            auto scan_paren_delta = [&](uint32_t off, uint32_t len, int& depth) {
+                uint32_t p = off, end = off + len;
+                while (p < end) {
+                    uint8_t b = slab_bytes[p];
+                    if (b == '/' && p + 1u < end && slab_bytes[p + 1u] == '*') {
+                        p += 2u;
+                        while (p + 1u < end && !(slab_bytes[p] == '*' && slab_bytes[p + 1u] == '/')) p++;
+                        if (p + 1u < end) p += 2u;
+                        continue;
+                    }
+                    if (b == '/' && p + 1u < end && slab_bytes[p + 1u] == '/') {
+                        p += 2u;
+                        while (p < end && slab_bytes[p] != '\n') p++;
+                        continue;
+                    }
+                    if (b == '"' || b == '\'') {
+                        uint8_t q = b;
+                        p++;
+                        while (p < end && slab_bytes[p] != q) {
+                            if (slab_bytes[p] == '\\' && p + 1u < end) p += 2u;
+                            else p++;
+                        }
+                        if (p < end) p++;
+                        continue;
+                    }
+                    if (b == '(') depth++;
+                    else if (b == ')' && depth > 0) depth--;
+                    p++;
+                }
+            };
+
+            std::vector<uint8_t> stitched_extra;
+            uint32_t base_slab_len = (uint32_t)[vfs.slab.buf length];
+            uint32_t ci = 0u;
+            while (ci < total_chunks) {
+                if ((ch[ci].flags & (CHK_TU_END | CHK_PRAGMA_RAW)) != 0u || ch[ci].src_len == 0u) {
+                    ci++;
+                    continue;
+                }
+                int depth = 0;
+                scan_paren_delta(ch[ci].src_off, ch[ci].src_len, depth);
+                if (depth <= 0) {
+                    ci++;
+                    continue;
+                }
+                uint32_t tu_id = ch[ci].tu_id;
+                uint32_t cj = ci + 1u;
+                while (cj < total_chunks && depth > 0 && ch[cj].tu_id == tu_id &&
+                       (ch[cj].flags & (CHK_TU_END | CHK_PRAGMA_RAW)) == 0u) {
+                    if (ch[cj].src_len > 0u) {
+                        scan_paren_delta(ch[cj].src_off, ch[cj].src_len, depth);
+                    }
+                    cj++;
+                }
+                if (cj > ci + 1u) {
+                    uint64_t new_off64 = (uint64_t)base_slab_len + (uint64_t)stitched_extra.size();
+                    if (new_off64 < 0x7FFFF000ULL) {
+                        uint32_t new_off = (uint32_t)new_off64;
+                        size_t start_sz = stitched_extra.size();
+                        for (uint32_t k = ci; k < cj; k++) {
+                            if (ch[k].src_len > 0u) {
+                                const uint8_t* sp = slab_bytes + ch[k].src_off;
+                                stitched_extra.insert(stitched_extra.end(), sp, sp + ch[k].src_len);
+                                if (sp[ch[k].src_len - 1u] != '\n') stitched_extra.push_back('\n');
+                            }
+                            if (k > ci) {
+                                ch[k].src_len = 0u;
+                                ch[k].flags &= ~CHK_RAW_COPY_SAFE;
+                            }
+                        }
+                        ch[ci].src_off = new_off;
+                        ch[ci].src_len = (uint32_t)(stitched_extra.size() - start_sz);
+                        ch[ci].flags &= ~CHK_RAW_COPY_SAFE;
+                    }
+                }
+                ci = cj;
+            }
+            if (!stitched_extra.empty()) {
+                if (getenv("GPUCC_PP_TRACE")) {
+                    uint32_t max_ch = 0u, n_nonzero = 0u;
+                    for (uint32_t k = 0u; k < total_chunks; k++) {
+                        if (ch[k].src_len > 0u) n_nonzero++;
+                        if (ch[k].src_len > max_ch) max_ch = ch[k].src_len;
+                    }
+                    fprintf(stderr, "  [pp stitch] extra=%zu bytes, nonzero_chunks=%u/%u, max_chunk_len=%u\n",
+                            stitched_extra.size(), n_nonzero, total_chunks, max_ch);
+                }
+                size_t tot_sz = (size_t)base_slab_len + stitched_extra.size();
+                C.stitched_slab.ensure(dev, tot_sz);
+                uint8_t* dst = C.stitched_slab.ptr<uint8_t>();
+                memcpy(dst, slab_bytes, base_slab_len);
+                memcpy(dst + base_slab_len, stitched_extra.data(), stitched_extra.size());
+                pass2_slab = C.stitched_slab.buf;
+            }
+        }
+
         // ---------------- Pass 2: parallel expansion + gather ----------------
         double p2_gpu = 0.0;
         uint32_t p2_scale = C.hint_p2_scale;
+        if (total_chunks > 0u) {
+            const PpChunk* chp = C.chunks.ptr<PpChunk>();
+            uint32_t max_ch_len = 0u;
+            for (uint32_t i = 0u; i < total_chunks; i++) {
+                if (chp[i].src_len > max_ch_len) max_ch_len = chp[i].src_len;
+            }
+            while (p2_scale < 32u && (uint64_t)PP2_BASE_CAPS.out * p2_scale < (uint64_t)max_ch_len * 2ULL) {
+                p2_scale *= 2u;
+            }
+        }
         uint64_t est_stage = (uint64_t)vfs.data_size * 4ULL +
                              (uint64_t)total_chunks * 128ULL + 65536ULL;
         if (est_stage > 0x7FFFFFF0ULL) est_stage = 0x7FFFFFF0ULL;
@@ -378,7 +490,7 @@ static void run_gpu_preprocessor_impl(
                 {
                     id<MTLComputeCommandEncoder> enc = [cbx computeCommandEncoder];
                     [enc setComputePipelineState:C.p_p2_expand];
-                    [enc setBuffer:vfs.slab.buf offset:0 atIndex:0];
+                    [enc setBuffer:pass2_slab offset:0 atIndex:0];
                     [enc setBytes:&vp length:sizeof(vp) atIndex:1];
                     [enc setBuffer:pass0.vmd_defs.buf offset:0 atIndex:2];
                     [enc setBuffer:pass0.vmd_params.buf offset:0 atIndex:3];
@@ -399,7 +511,14 @@ static void run_gpu_preprocessor_impl(
                           threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
                     [enc endEncoding];
                 }
-                p2_gpu += metal_commit_wait(cbx);
+                double att_ms = metal_commit_wait(cbx);
+                p2_gpu += att_ms;
+                if (getenv("GPUCC_PP_TRACE")) {
+                    PpExecControl ctl_dbg = *C.ctrl.ptr<PpExecControl>();
+                    fprintf(stderr, "  [p2 attempt %d] scale=%u stage_cap=%llu workers=%u gpu=%.1fms ovf=0x%x bump=%u\n",
+                            attempt, p2_scale, (unsigned long long)stage_cap, p2_workers, att_ms,
+                            ctl_dbg.overflow_flags, ctl_dbg.stage_bump);
+                }
             }
 
             PpExecControl ctl = *C.ctrl.ptr<PpExecControl>();
@@ -421,7 +540,10 @@ static void run_gpu_preprocessor_impl(
             }
             bool progressed = false;
             if (ovf_scratch) {
-                if (p2_scale >= 64u) { fprintf(stderr, "[Metal] pp: pass2 scratch cap exhausted\n"); exit(1); }
+                if (p2_scale >= 128u) {
+                    fprintf(stderr, "[Metal] pp: pass2 scratch cap exhausted (ovf=0x%x)\n", ctl.overflow_flags);
+                    exit(1);
+                }
                 p2_scale *= 2u;
                 C.hint_p2_scale = std::max(C.hint_p2_scale, p2_scale);
                 progressed = true;
@@ -466,7 +588,7 @@ static void run_gpu_preprocessor_impl(
                 [enc setBuffer:C.out_off.buf offset:0 atIndex:3];
                 [enc setBuffer:ts.src_buf offset:0 atIndex:4];
                 [enc setBytes:&total_chunks length:sizeof(total_chunks) atIndex:5];
-                [enc setBuffer:vfs.slab.buf offset:0 atIndex:6];
+                [enc setBuffer:pass2_slab offset:0 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(total_chunks, tpg), 1, 1)
                       threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
             }

@@ -164,8 +164,10 @@ struct SymRec {
     uint16_t align;          // offset 52 (effective object alignment)
     uint8_t  is_alias;       // offset 54 (1 => __attribute__((alias(...))) target in asm_name)
     uint8_t  _pad;           // offset 55
+    uint32_t sec_name_off;   // offset 56 (bit 31 => offset in tu_synth, else offset in src)
+    uint32_t sec_name_len;   // offset 60 (0 => default section)
 };
-static_assert(sizeof(SymRec) == 56, "SymRec layout mismatch");
+static_assert(sizeof(SymRec) == 64, "SymRec layout mismatch");
 static_assert(offsetof(SymRec, next_hash) == 28, "SymRec next_hash offset");
 static_assert(offsetof(SymRec, func_job_idx) == 32, "SymRec func_job_idx offset");
 static_assert(offsetof(SymRec, kind) == 44, "SymRec kind offset");

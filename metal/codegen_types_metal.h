@@ -177,7 +177,9 @@ struct CgAsmOp {
     uint8_t  tied_to;      // output operand index for kind==3
     uint8_t  earlyclobber; // 1 if '&'
     uint8_t  arg_slot;     // slot in asm_args[] or 0xFF
-    uint32_t _pad;
+    int8_t   fixed_reg;    // -1 if unconstrained, else 0..28 (register ... asm("xN"))
+    uint8_t  _pad0;
+    uint16_t _pad1;
 };
 static_assert(sizeof(CgAsmOp) == 32, "CgAsmOp layout mismatch");
 

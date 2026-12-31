@@ -17,7 +17,7 @@ using namespace metal;
 
 inline bool pp2_out_ensure(thread PpExecState& st, uint extra) {
     if (st.out_used + extra > st.out_cap) {
-        st.overflow |= PP_EXEC_OVF_SCRATCH;
+        st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 23);
         return false;
     }
     return true;
@@ -27,7 +27,7 @@ inline void pp2_out_byte(thread PpExecState& st, uchar c) {
     if (st.out_used < st.out_cap) {
         st.out[st.out_used++] = c;
     } else {
-        st.overflow |= PP_EXEC_OVF_SCRATCH;
+        st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 24);
     }
 }
 
@@ -35,7 +35,7 @@ inline void pp2_out_byte(thread PpExecState& st, uchar c) {
 // chunks when source/destination offsets are suitably aligned.
 inline void pp2_out_bytes(thread PpExecState& st, device const uchar* base, uint off, uint n) {
     if (st.out_used + n > st.out_cap) {
-        st.overflow |= PP_EXEC_OVF_SCRATCH;
+        st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 25);
         return;
     }
     device uchar* dst = st.out + st.out_used;
@@ -290,6 +290,23 @@ kernel void k_pp_expand_chunks(
                         if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) { fatal = true; break; }
                         continue;
                     }
+                    // Scan pp-numbers as a unit so integer/float suffixes like `1UL`, `0x1ULL`,
+                    // `1e5` are never mistakenly split when `UL`/`ULL` is also a macro name!
+                    if (pp_is_digit(ch) || (ch == '.' && p + 1u < end && pp_is_digit(vfs_slab[p + 1u]))) {
+                        p++;
+                        bool exp_sign = false;
+                        while (p < end) {
+                            uchar nc = vfs_slab[p];
+                            if (pp_is_ident_cont(nc)) {
+                                exp_sign = (nc == 'e' || nc == 'E' || nc == 'p' || nc == 'P');
+                                p++; continue;
+                            }
+                            if (nc == '.') { exp_sign = false; p++; continue; }
+                            if (exp_sign && (nc == '+' || nc == '-')) { exp_sign = false; p++; continue; }
+                            break;
+                        }
+                        continue;
+                    }
                     if (pp_is_ident_start(ch)) {
                         uint id_start = p;
                         ulong h = 14695981039346656037UL;
@@ -371,6 +388,7 @@ kernel void k_pp_expand_chunks(
                                 steps++;
                                 continue;
                             }
+                            pp_reclaim_pools(st);
                             PpTok t; ushort fh;
                             if (!pp_pop_next_token(st, t, fh)) { steps++; continue; }
                             pp_process_token(st, t, fh);
@@ -427,7 +445,7 @@ kernel void k_pp_expand_chunks(
         }
 
         if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) {
-            atomic_fetch_or_explicit(ctrl + 1, PP_EXEC_OVF_SCRATCH, memory_order_relaxed);
+            atomic_fetch_or_explicit(ctrl + 1, st.overflow, memory_order_relaxed);
             d_out_len[cid] = 0u;
             d_stage_off[cid] = 0u;
             break;

@@ -418,6 +418,8 @@ kernel void k_arm64_lower_count(
             case A64_IR_CBNZ32: wc += 1u; break;
             case A64_IR_BL_SYM: wc += 1u; rc += 1u; break;
             case A64_IR_BLR: wc += 1u; break;
+            case A64_IR_ADR_LBL: wc += 1u; break;
+            case A64_IR_BR: wc += 1u; break;
             case A64_IR_MOV_RR64: wc += 1u; break;
             case A64_IR_MOV_RR32: wc += 1u; break;
             case A64_IR_MOV_IMM64: wc += a64_mov_imm64_words(o.imm); break;
@@ -595,6 +597,19 @@ kernel void k_arm64_lower_emit(
                 code[w++] = 0x14000000u | ((uint)delta & 0x03FFFFFFu);
                 break;
             }
+            case A64_IR_ADR_LBL: {
+                ulong lw = label_word_at(label_offs, lbl_base, o.aux, num_labels);
+                long byte_delta = ((long)lw - (long)(w - start_word)) * 4L;
+                if (byte_delta < -1048576L || byte_delta > 1048575L) a64_set_err(err_flags, 1u);
+                uint imm = (uint)byte_delta & 0x1FFFFFu;
+                uint immlo = imm & 3u;
+                uint immhi = (imm >> 2) & 0x7FFFFu;
+                code[w++] = 0x10000000u | (immlo << 29) | (immhi << 5) | r1;
+                break;
+            }
+            case A64_IR_BR:
+                code[w++] = 0xD61F0000u | (r1 << 5);
+                break;
             case A64_IR_B_COND: {
                 ulong lw = label_word_at(label_offs, lbl_base, o.aux, num_labels);
                 long delta = (long)lw - (long)(w - start_word);
