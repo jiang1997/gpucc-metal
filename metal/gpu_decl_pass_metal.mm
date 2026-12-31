@@ -5,6 +5,7 @@
 #include <mutex>
 #include <vector>
 #include <string>
+#include <algorithm>
 
 // ============================================================
 // Pipeline cache
@@ -13,6 +14,11 @@ struct GpuDeclCacheMetal {
     bool initialized = false;
     id<MTLComputePipelineState> p_decl = nil;
     id<MTLComputePipelineState> p_classify = nil;
+
+    // Persistent 512-worker scratch pool + work-stealing state (reused across runs).
+    MetalBuffer scratch;
+    MetalBuffer next_tu_buf;
+    MetalBuffer tu_order_buf;
 
     void init() {
         if (initialized) return;
@@ -59,10 +65,10 @@ bool run_gpu_decl_pass_metal(
     auto t_wall0 = std::chrono::high_resolution_clock::now();
     if (out_gpu_ms) *out_gpu_ms = 0.0;
     if (out_wall_ms) *out_wall_ms = 0.0;
-    out.release();
+    out.reset_for_reuse();
     auto fail_empty = [&](const std::string& msg) -> bool {
         if (out_error) *out_error = msg;
-        out.release();
+        out.reset_for_reuse();
         if (out_wall_ms) {
             auto t1 = std::chrono::high_resolution_clock::now();
             *out_wall_ms = std::chrono::duration<double, std::milli>(t1 - t_wall0).count();
@@ -150,6 +156,7 @@ bool run_gpu_decl_pass_metal(
         data_total > 0xFFFFFFFFULL || drel_total > 0xFFFFFFFFULL ||
         job_total > 0xFFFFFFFFULL || hash_total > 0xFFFFFFFFULL) {
         if (out_error) *out_error = "decl pass arena size exceeds 32-bit offsets";
+        out.reset_for_reuse();
         return false;
     }
 
@@ -173,8 +180,30 @@ bool run_gpu_decl_pass_metal(
         out.agg_classes.ensure(dev, (size_t)type_total * sizeof(Arm64AggClass));
         out.sym_hash.ensure(dev, (size_t)hash_total * sizeof(int32_t));
         out.tag_hash.ensure(dev, (size_t)hash_total * sizeof(int32_t));
-        MetalBuffer scratch;
-        scratch.ensure(dev, (size_t)num_tus * (size_t)DECL_TU_SCRATCH_BYTES);
+        C.scratch.ensure(dev, (size_t)DECL_MAX_WORKERS * (size_t)DECL_TU_SCRATCH_BYTES);
+        C.next_tu_buf.ensure(dev, 16u);
+        C.tu_order_buf.ensure(dev, (size_t)num_tus * sizeof(uint32_t));
+
+        // O(N) 32-bucket counting pass: descending by tok_count (heaviest TUs first).
+        std::vector<uint32_t> tu_order(num_tus);
+        {
+            std::vector<uint32_t> buckets[32];
+            for (uint32_t t = 0u; t < num_tus; t++) {
+                uint32_t n = h_tus[t].tok_count;
+                uint32_t b = 0u;
+                if (n > 0u) {
+                    b = 31u - (uint32_t)__builtin_clz(n);
+                    if (b > 31u) b = 31u;
+                }
+                buckets[b].push_back(t);
+            }
+            size_t pos = 0u;
+            for (int b = 31; b >= 0; b--) {
+                for (uint32_t t : buckets[b]) tu_order[pos++] = t;
+            }
+        }
+        memcpy(C.tu_order_buf.raw(), tu_order.data(), (size_t)num_tus * sizeof(uint32_t));
+        memset(C.next_tu_buf.raw(), 0, 16u);
 
         memset(out.sym_hash.raw(), 0xFF, (size_t)hash_total * sizeof(int32_t));
         memset(out.tag_hash.raw(), 0xFF, (size_t)hash_total * sizeof(int32_t));
@@ -206,11 +235,15 @@ bool run_gpu_decl_pass_metal(
             [enc setBuffer:out.func_jobs.buf offset:0 atIndex:17];
             [enc setBuffer:out.sym_hash.buf offset:0 atIndex:18];
             [enc setBuffer:out.tag_hash.buf offset:0 atIndex:19];
-            [enc setBuffer:scratch.buf offset:0 atIndex:20];
+            [enc setBuffer:C.scratch.buf offset:0 atIndex:20];
             [enc setBytes:&num_tus length:sizeof(uint32_t) atIndex:21];
             [enc setBuffer:out.agg_classes.buf offset:0 atIndex:22];
-            [enc dispatchThreadgroups:MTLSizeMake(num_tus, 1, 1)
-                  threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc setBuffer:C.tu_order_buf.buf offset:0 atIndex:23];
+            [enc setBuffer:C.next_tu_buf.buf offset:0 atIndex:24];
+            uint32_t num_workers = std::min<uint32_t>(num_tus, DECL_MAX_WORKERS);
+            [enc setBytes:&num_workers length:sizeof(uint32_t) atIndex:25];
+            [enc dispatchThreadgroups:MTLSizeMake(decl_ceil_div(num_workers, 64u), 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             [enc endEncoding];
         }
         {
@@ -227,7 +260,6 @@ bool run_gpu_decl_pass_metal(
         }
         double gpu_ms = metal_commit_wait(cb);
         if (out_gpu_ms) *out_gpu_ms = gpu_ms;
-        scratch.release();
     }
 
     const DeclTuSlice* hs = out.tu_slices.ptr<DeclTuSlice>();
@@ -238,7 +270,7 @@ bool run_gpu_decl_pass_metal(
                      "decl pass TU %u failed: error_code=%d error_tok=%u overflow_flags=0x%x",
                      t, hs[t].error_code, hs[t].error_tok, hs[t].overflow_flags);
             if (out_error) *out_error = buf;
-            out.release();
+            out.reset_for_reuse();
             if (out_wall_ms) {
                 auto t1 = std::chrono::high_resolution_clock::now();
                 *out_wall_ms = std::chrono::duration<double, std::milli>(t1 - t_wall0).count();

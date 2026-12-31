@@ -1,5 +1,6 @@
 #include "gpu_compiler_metal.h"
 #include "gpu_arm64_macho_metal.h"
+#include "metal_primitives.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,10 @@ static void print_profile(const GpuccProfile& p, double link_ms) {
     fprintf(stderr, "  backend total:    %8.3f ms wall\n", p.backend_wall_ms);
     if (link_ms > 0.0) fprintf(stderr, "  link (clang):     %8.3f ms wall\n", link_ms);
     fprintf(stderr, "  total wall:       %8.3f ms\n", p.total_wall_ms + link_ms);
+    uint64_t ah = 0, am = 0;
+    metal_binary_archive_stats(&ah, &am);
+    fprintf(stderr, "  pipeline cache:   %llu hits, %llu misses\n",
+            (unsigned long long)ah, (unsigned long long)am);
 }
 
 int main(int argc, char** argv) {

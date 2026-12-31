@@ -2,6 +2,8 @@
 #include "decl_common.metal"
 using namespace metal;
 
+constant uint DECL_MAX_WORKERS = 512u;
+
 // ============================================================
 // Per-TU scratch layout (device memory, explicit stacks, NO recursion)
 // ============================================================
@@ -3133,14 +3135,21 @@ kernel void k_decl_pass_metal(
     device uchar* scratch_all [[buffer(20)]],
     constant uint& num_tus [[buffer(21)]],
     device Arm64AggClass* agg_all [[buffer(22)]],
+    device const uint* tu_order [[buffer(23)]],
+    device atomic_uint* next_tu [[buffer(24)]],
+    constant uint& num_workers [[buffer(25)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (gid >= num_tus) return;
-    device DeclTuSlice* sl = &slices[gid];
-    TuDesc tu = tus[gid];
+    if (gid >= num_workers) return;
     device uchar* scratch_tu = scratch_all + (ulong)gid * (ulong)DECL_TU_SCRATCH_BYTES;
-    // zero scratch header fields (task queue/chunks/levels/results)
     device DeclScratch* S = (device DeclScratch*)scratch_tu;
+    for (;;) {
+    uint ord = atomic_fetch_add_explicit(next_tu, 1u, memory_order_relaxed);
+    if (ord >= num_tus) break;
+    uint tu_id = tu_order[ord];
+    device DeclTuSlice* sl = &slices[tu_id];
+    TuDesc tu = tus[tu_id];
+    // zero scratch header fields (task queue/chunks/levels/results)
     // We only need to zero the counts/small state; avoid clearing large arrays.
     S->task_head = 0u; S->task_tail = 0u;
     S->nchunks = 0u;
@@ -3166,7 +3175,7 @@ kernel void k_decl_pass_metal(
     E->tag_hash = tag_hash_all + sl->hash_base;
     E->sl = sl;
     E->sc = S;
-    E->tu_id = gid;
+    E->tu_id = tu_id;
     E->tok_start = tu.tok_start;
     E->tok_end = (tu.tok_count > 0u) ? (tu.tok_start + tu.tok_count) : tu.tok_start;
 
@@ -3889,6 +3898,7 @@ kernel void k_decl_pass_metal(
     for (uint i = 0u; i < sl->num_types; i++) {
         Arm64AggClass c; c.kind = (uchar)A64_AGG_NONE; c.count = 0u; c._pad0 = 0u;
         agg_all[sl->type_base + i] = c;
+    }
     }
 }
 

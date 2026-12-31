@@ -4,6 +4,10 @@
 #include <vector>
 #include <chrono>
 #include <mutex>
+#include <unordered_map>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifndef METAL_SRC_DIR
 #define METAL_SRC_DIR "metal"
@@ -53,6 +57,93 @@ static std::string metal_read_text_file(const char* path) {
     while ((got = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, got);
     fclose(f);
     return s;
+}
+
+// ============================================================
+// MTLBinaryArchive disk pipeline cache helpers
+// ============================================================
+
+struct MetalLibHashInfo {
+    std::string stem;
+    uint64_t src_hash = 0;
+};
+
+static std::mutex& metal_lib_registry_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::unordered_map<void*, MetalLibHashInfo>& metal_lib_registry() {
+    static std::unordered_map<void*, MetalLibHashInfo> m;
+    return m;
+}
+
+static std::mutex& metal_ba_stats_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static uint64_t g_metal_ba_hits = 0;
+static uint64_t g_metal_ba_misses = 0;
+
+void metal_binary_archive_stats(uint64_t* out_hits, uint64_t* out_misses) {
+    std::lock_guard<std::mutex> lk(metal_ba_stats_mutex());
+    if (out_hits) *out_hits = g_metal_ba_hits;
+    if (out_misses) *out_misses = g_metal_ba_misses;
+}
+
+static inline uint64_t metal_fnv1a_continue(uint64_t h, const void* data, size_t n) {
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static inline uint64_t metal_fnv1a(const void* data, size_t n) {
+    return metal_fnv1a_continue(14695981039346656037ULL, data, n);
+}
+
+static std::string metal_shader_stem(const char* shader_file) {
+    std::string p = shader_file ? shader_file : "";
+    size_t slash = p.find_last_of('/');
+    if (slash != std::string::npos) p = p.substr(slash + 1);
+    size_t dot = p.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) p = p.substr(0, dot);
+    return p;
+}
+
+static void metal_mkdir_p(const std::string& dir) {
+    if (dir.empty()) return;
+    std::string cur;
+    size_t i = 0;
+    if (dir[0] == '/') { cur = "/"; i = 1; }
+    while (i <= dir.size()) {
+        size_t j = dir.find('/', i);
+        if (j == std::string::npos) j = dir.size();
+        if (j > i) {
+            if (!cur.empty() && cur.back() != '/') cur += '/';
+            cur.append(dir, i, j - i);
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                // Best effort; serialization is always optional.
+            }
+        }
+        i = j + 1;
+    }
+}
+
+static bool metal_no_cache_env() {
+    const char* v = getenv("GPUCC_METAL_NO_CACHE");
+    return v && strcmp(v, "1") == 0;
+}
+
+static std::string metal_cache_dir_env() {
+    const char* env = getenv("GPUCC_METAL_CACHE_DIR");
+    if (env && *env) return std::string(env);
+    const char* home = getenv("HOME");
+    if (home && *home) return std::string(home) + "/.cache/gpucc-metal";
+    return "/tmp/gpucc-metal-cache";
 }
 
 id<MTLLibrary> metal_load_library(id<MTLDevice> dev, const char* shader_file) {
@@ -138,6 +229,24 @@ id<MTLLibrary> metal_load_library(id<MTLDevice> dev, const char* shader_file) {
         }
         [src release];
         [opts release];
+
+        // Register shader stem + FNV-1a(device.name + expanded shader source)
+        // keyed by library pointer for metal_make_pipeline's archive key.
+        {
+            std::string dname;
+            if (dev) {
+                const char* n = [[dev name] UTF8String];
+                if (n) dname = n;
+            }
+            uint64_t h = metal_fnv1a(dname.data(), dname.size());
+            h = metal_fnv1a_continue(h, "\n", 1u);
+            h = metal_fnv1a_continue(h, shader_src.data(), shader_src.size());
+            std::lock_guard<std::mutex> lk(metal_lib_registry_mutex());
+            MetalLibHashInfo info;
+            info.stem = metal_shader_stem(shader_file);
+            info.src_hash = h;
+            metal_lib_registry()[(__bridge void*)lib] = info;
+        }
         return lib;
     }
 }
@@ -152,13 +261,125 @@ id<MTLComputePipelineState> metal_make_pipeline(
             fprintf(stderr, "[Metal] kernel function '%s' not found in shader library\n", fn_name);
             exit(1);
         }
+
+        if (metal_no_cache_env()) {
+            NSError* err = nil;
+            id<MTLComputePipelineState> pso =
+                [dev newComputePipelineStateWithFunction:fn error:&err];
+            [fn release];
+            if (!pso) {
+                fprintf(stderr, "[Metal] Failed to create pipeline state for '%s':\n%s\n",
+                        fn_name, err ? [[err localizedDescription] UTF8String] : "(no error)");
+                exit(1);
+            }
+            return pso;
+        }
+
+        MetalLibHashInfo info;
+        bool have_info = false;
+        {
+            std::lock_guard<std::mutex> lk(metal_lib_registry_mutex());
+            auto it = metal_lib_registry().find((__bridge void*)lib);
+            if (it != metal_lib_registry().end()) {
+                info = it->second;
+                have_info = true;
+            }
+        }
+
+        std::string cache_dir = metal_cache_dir_env();
+        metal_mkdir_p(cache_dir);
+        std::string archive_path;
+        if (have_info) {
+            uint64_t fn_hash = metal_fnv1a_continue(info.src_hash, fn_name, strlen(fn_name));
+            char hex[17];
+            snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)fn_hash);
+            archive_path = cache_dir + "/" + info.stem + "_" + std::string(fn_name) +
+                           "_" + std::string(hex) + ".metallib.bin";
+        }
+
+        // ---------------- Cache hit path ----------------
+        if (!archive_path.empty() && access(archive_path.c_str(), R_OK) == 0) {
+            NSString* path_s = [NSString stringWithUTF8String:archive_path.c_str()];
+            NSURL* url = [NSURL fileURLWithPath:path_s];
+            MTLBinaryArchiveDescriptor* bad = [[MTLBinaryArchiveDescriptor alloc] init];
+            bad.url = url;
+            NSError* err = nil;
+            id<MTLBinaryArchive> ba = [dev newBinaryArchiveWithDescriptor:bad error:&err];
+            [bad release];
+            if (ba) {
+                MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+                desc.computeFunction = fn;
+                desc.binaryArchives = @[ba];
+                err = nil;
+                id<MTLComputePipelineState> pso =
+                    [dev newComputePipelineStateWithDescriptor:desc
+                                                       options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                    reflection:nil
+                                                         error:&err];
+                [desc release];
+                [ba release];
+                if (pso) {
+                    {
+                        std::lock_guard<std::mutex> lk(metal_ba_stats_mutex());
+                        g_metal_ba_hits++;
+                    }
+                    [fn release];
+                    return pso;
+                }
+            }
+        }
+
+        // ---------------- Cache miss / fallback path ----------------
         NSError* err = nil;
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        id<MTLBinaryArchive> ba = nil;
+        {
+            MTLBinaryArchiveDescriptor* bad = [[MTLBinaryArchiveDescriptor alloc] init];
+            bad.url = nil;
+            ba = [dev newBinaryArchiveWithDescriptor:bad error:&err];
+            [bad release];
+        }
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        if (ba) {
+            NSError* aerr = nil;
+            BOOL added = [ba addComputePipelineFunctionsWithDescriptor:desc error:&aerr];
+            if (added && !archive_path.empty()) {
+                char pidbuf[32];
+                snprintf(pidbuf, sizeof(pidbuf), "%ld", (long)getpid());
+                std::string tmp = archive_path + ".tmp." + pidbuf;
+                NSString* tmp_s = [NSString stringWithUTF8String:tmp.c_str()];
+                NSURL* tmp_url = [NSURL fileURLWithPath:tmp_s];
+                NSError* serr = nil;
+                if ([ba serializeToURL:tmp_url error:&serr]) {
+                    if (rename(tmp.c_str(), archive_path.c_str()) != 0) {
+                        unlink(tmp.c_str());
+                    }
+                } else {
+                    unlink(tmp.c_str());
+                }
+            }
+        }
+        err = nil;
+        id<MTLComputePipelineState> pso =
+            [dev newComputePipelineStateWithDescriptor:desc
+                                               options:MTLPipelineOptionNone
+                                            reflection:nil
+                                                 error:&err];
+        if (!pso) {
+            err = nil;
+            pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        }
+        [desc release];
+        [ba release];
         [fn release];
         if (!pso) {
             fprintf(stderr, "[Metal] Failed to create pipeline state for '%s':\n%s\n",
                     fn_name, err ? [[err localizedDescription] UTF8String] : "(no error)");
             exit(1);
+        }
+        {
+            std::lock_guard<std::mutex> lk(metal_ba_stats_mutex());
+            g_metal_ba_misses++;
         }
         return pso;
     }

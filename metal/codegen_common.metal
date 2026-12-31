@@ -117,4 +117,20 @@ static_assert(sizeof(CgExtSym) == 8, "CgExtSym layout mismatch");
 
 constant uint CG_JOB_SCRATCH_BYTES = 65536u;
 
+struct CgRemapJobDesc {
+    uint op_base;
+    uint num_ops;
+    uint decl_map_off;
+    uint decl_map_len;
+    uint ro_map_off;
+    uint ro_map_len;
+    uint static_map_off;
+    uint static_map_len;
+    uint helper_map_off;
+    uint ext_map_off;
+    uint ext_map_len;
+    uint _pad;
+};
+static_assert(sizeof(CgRemapJobDesc) == 48, "CgRemapJobDesc layout mismatch");
+
 #endif // CODEGEN_COMMON_METAL

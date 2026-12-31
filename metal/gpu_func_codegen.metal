@@ -3,6 +3,8 @@
 
 using namespace metal;
 
+constant uint CG_MAX_WORKERS = 512u;
+
 // ============================================================
 // Phase 3C: iterative GPU C99 function parser + ARM64 codegen
 // ============================================================
@@ -5854,13 +5856,20 @@ kernel void k_func_codegen_metal(
     device CgExtSym* extsyms_all [[buffer(26)]],
     device uchar* scratch_all [[buffer(27)]],
     constant uint& num_jobs [[buffer(28)]],
+    device const uint* job_order [[buffer(29)]],
+    device atomic_uint* next_job [[buffer(30)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (gid >= num_jobs) return;
-    CgJobSlice J = jobs[gid];
-    DeclTuSlice ds = decl_slices[J.tu_id];
-    device CgScratch* S = (device CgScratch*)(scratch_all + (ulong)J.scratch_base);
+    uint num_workers = min(num_jobs, CG_MAX_WORKERS);
+    if (gid >= num_workers) return;
+    device CgScratch* S = (device CgScratch*)(scratch_all + (ulong)gid * (ulong)CG_JOB_SCRATCH_BYTES);
     device CgEnv* E = &S->E;
+    for (;;) {
+    uint ord = atomic_fetch_add_explicit(next_job, 1u, memory_order_relaxed);
+    if (ord >= num_jobs) break;
+    uint job_id = job_order[ord];
+    CgJobSlice J = jobs[job_id];
+    DeclTuSlice ds = decl_slices[J.tu_id];
     S->sp = 0u;
     S->pad = 0u;
 
@@ -6139,5 +6148,56 @@ kernel void k_func_codegen_metal(
     J.error_tok = E->error_tok;
     J.overflow_flags = E->overflow_flags;
     J.has_vla = E->has_vla;
-    jobs[gid] = J;
+    jobs[job_id] = J;
+    }
+}
+
+// ============================================================
+// Phase 3C -> 3A in-place GPU symbol remap (1 thread per job)
+// ============================================================
+kernel void k_cg_remap_ops_metal(
+    device const CgRemapJobDesc* remap_jobs [[buffer(0)]],
+    device const uint* decl_map [[buffer(1)]],
+    device const uint* ro_map [[buffer(2)]],
+    device const uint* static_map [[buffer(3)]],
+    device const uint* helper_map [[buffer(4)]],
+    device const uint* ext_map [[buffer(5)]],
+    device Arm64IrOp* ops [[buffer(6)]],
+    device atomic_uint* err_flag [[buffer(7)]],
+    constant uint& num_jobs [[buffer(8)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= num_jobs) return;
+    CgRemapJobDesc d = remap_jobs[gid];
+    uint op_end = d.op_base + d.num_ops;
+    for (uint i = d.op_base; i < op_end; i++) {
+        Arm64IrOp o = ops[i];
+        uint opc = (uint)o.op;
+        if (opc != (uint)A64_IR_BL_SYM && opc != (uint)A64_IR_ADDR_SYM &&
+            opc != (uint)A64_IR_ADDR_GOT) continue;
+        uint aux = o.aux;
+        uint tag = aux & CG_SYM_TAG_MASK;
+        uint idx = aux & CG_SYM_INDEX_MASK;
+        uint naux = 0xFFFFFFFFu;
+        if (tag == CG_SYM_DECL_BASE) {
+            if (idx < d.decl_map_len) naux = decl_map[d.decl_map_off + idx];
+        } else if (tag == CG_SYM_RO_TAG) {
+            if (idx < d.ro_map_len) naux = ro_map[d.ro_map_off + idx];
+        } else if (tag == CG_SYM_STATIC_TAG) {
+            if (idx < d.static_map_len) naux = static_map[d.static_map_off + idx];
+        } else {
+            if (idx < CG_HELPER_COUNT) {
+                naux = helper_map[d.helper_map_off + idx];
+            } else {
+                uint exi = idx - CG_HELPER_COUNT;
+                if (exi < d.ext_map_len) naux = ext_map[d.ext_map_off + exi];
+            }
+        }
+        if (naux == 0xFFFFFFFFu) {
+            atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);
+        } else {
+            o.aux = naux;
+            ops[i] = o;
+        }
+    }
 }

@@ -88,7 +88,8 @@ static bool a64v_off_unscaled_ok(long off) {
     return off >= -256L && off <= 255L;
 }
 
-static bool a64v_validate_input(const GpuArm64Input& in, std::string& err) {
+static bool a64v_validate_input(const GpuArm64Input& in, uint64_t num_ops,
+                                 bool skip_ops, std::string& err) {
     auto fail = [&](const std::string& m) -> bool {
         err = m;
         return false;
@@ -97,7 +98,6 @@ static bool a64v_validate_input(const GpuArm64Input& in, std::string& err) {
     const uint64_t num_tus   = (uint64_t)in.tus.size();
     const uint64_t num_funcs = (uint64_t)in.funcs.size();
     const uint64_t num_syms  = (uint64_t)in.syms.size();
-    const uint64_t num_ops   = (uint64_t)in.ops.size();
     const uint64_t num_names = (uint64_t)in.sym_names.size();
     const uint64_t num_const = (uint64_t)in.const_blob.size();
     const uint64_t num_data  = (uint64_t)in.data_blob.size();
@@ -182,6 +182,7 @@ static bool a64v_validate_input(const GpuArm64Input& in, std::string& err) {
 
             uint64_t ir_start = (uint64_t)fn.ir_start;
             uint64_t ir_end = ir_start + (uint64_t)fn.ir_count;
+            if (skip_ops) continue;
             std::vector<uint8_t> defined((size_t)fn.num_labels, 0u);
 
             for (uint64_t i = ir_start; i < ir_end; i++) {
@@ -498,8 +499,11 @@ static bool a64v_validate_input(const GpuArm64Input& in, std::string& err) {
     return true;
 }
 
-bool run_gpu_arm64_macho_metal(
+static bool a64_run_impl(
     const GpuArm64Input& in,
+    id<MTLBuffer> external_ops_buf,
+    uint32_t external_ops_count,
+    bool skip_ops_host_validation,
     MetalMachoOutput& out,
     double* out_lower_gpu_ms,
     double* out_macho_gpu_ms,
@@ -507,7 +511,11 @@ bool run_gpu_arm64_macho_metal(
     std::string* out_error)
 {
     std::string verr;
-    if (!a64v_validate_input(in, verr)) {
+    uint64_t v_num_ops = (external_ops_buf != nil)
+                             ? (uint64_t)external_ops_count
+                             : (uint64_t)in.ops.size();
+    bool v_skip_ops = (external_ops_buf != nil) && skip_ops_host_validation;
+    if (!a64v_validate_input(in, v_num_ops, v_skip_ops, verr)) {
         if (out_error) *out_error = verr;
         if (out_lower_gpu_ms) *out_lower_gpu_ms = 0.0;
         if (out_macho_gpu_ms) *out_macho_gpu_ms = 0.0;
@@ -541,7 +549,10 @@ bool run_gpu_arm64_macho_metal(
         uint32_t num_syms = (uint32_t)in.syms.size();
 
         // ---------------- Upload inputs (unified memory) ----------------
-        a64_upload(C.ops, dev, in.ops.data(), in.ops.size() * sizeof(Arm64IrOp));
+        if (external_ops_buf == nil) {
+            a64_upload(C.ops, dev, in.ops.data(), in.ops.size() * sizeof(Arm64IrOp));
+        }
+        id<MTLBuffer> ops_buf = (external_ops_buf != nil) ? external_ops_buf : C.ops.buf;
         a64_upload(C.syms, dev, in.syms.data(), in.syms.size() * sizeof(ObjSymInput));
         a64_upload(C.names, dev, in.sym_names.data(), in.sym_names.size());
         a64_upload(C.funcs, dev, in.funcs.data(), in.funcs.size() * sizeof(ObjFuncInput));
@@ -578,7 +589,7 @@ bool run_gpu_arm64_macho_metal(
             if (num_funcs > 0u) {
                 id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
                 [enc setComputePipelineState:C.p_lower_count];
-                [enc setBuffer:C.ops.buf offset:0 atIndex:0];
+                [enc setBuffer:ops_buf offset:0 atIndex:0];
                 [enc setBuffer:C.funcs.buf offset:0 atIndex:1];
                 [enc setBuffer:C.label_base.buf offset:0 atIndex:2];
                 [enc setBuffer:out.label_offs.buf offset:0 atIndex:3];
@@ -622,7 +633,7 @@ bool run_gpu_arm64_macho_metal(
             id<MTLCommandBuffer> cb2 = [metal_queue() commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb2 computeCommandEncoder];
             [enc setComputePipelineState:C.p_lower_emit];
-            [enc setBuffer:C.ops.buf offset:0 atIndex:0];
+            [enc setBuffer:ops_buf offset:0 atIndex:0];
             [enc setBuffer:C.funcs.buf offset:0 atIndex:1];
             [enc setBuffer:C.label_base.buf offset:0 atIndex:2];
             [enc setBuffer:out.label_offs.buf offset:0 atIndex:3];
@@ -724,6 +735,38 @@ bool run_gpu_arm64_macho_metal(
         *out_wall_ms = std::chrono::duration<double, std::milli>(t_wall1 - t_wall0).count();
     }
     return true;
+}
+
+bool run_gpu_arm64_macho_metal(
+    const GpuArm64Input& in,
+    MetalMachoOutput& out,
+    double* out_lower_gpu_ms,
+    double* out_macho_gpu_ms,
+    double* out_wall_ms,
+    std::string* out_error)
+{
+    return a64_run_impl(in, nil, 0u, false, out,
+                        out_lower_gpu_ms, out_macho_gpu_ms, out_wall_ms, out_error);
+}
+
+bool run_gpu_arm64_macho_metal_direct(
+    const GpuArm64Input& in,
+    id<MTLBuffer> external_ops_buf,
+    uint32_t external_ops_count,
+    bool skip_ops_host_validation,
+    MetalMachoOutput& out,
+    double* out_lower_gpu_ms,
+    double* out_macho_gpu_ms,
+    double* out_wall_ms,
+    std::string* out_error)
+{
+    if (external_ops_buf == nil) {
+        return a64_run_impl(in, nil, 0u, false, out,
+                            out_lower_gpu_ms, out_macho_gpu_ms, out_wall_ms, out_error);
+    }
+    return a64_run_impl(in, external_ops_buf, external_ops_count,
+                        skip_ops_host_validation, out,
+                        out_lower_gpu_ms, out_macho_gpu_ms, out_wall_ms, out_error);
 }
 
 bool write_macho_file(const MetalMachoOutput& out, uint32_t tu_idx, const std::string& path) {

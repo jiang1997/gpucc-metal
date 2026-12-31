@@ -46,7 +46,16 @@ per-stage timings to stderr. C99 torture output:
 C99 TORTURE SUITE: 39 PASSED, 0 FAILED
 ```
 
-## Apple M4 benchmark (measured after ABI/reloc fixes)
+## Apple M4 benchmark (measured after Optimizations 1 & 2)
+
+Optimization 1 adds an `MTLBinaryArchive` disk pipeline cache (one archive per
+shader/function keyed by `FNV-1a(device.name + shader_src, fn_name)`, stored
+under `GPUCC_METAL_CACHE_DIR` or `$HOME/.cache/gpucc-metal`; set
+`GPUCC_METAL_NO_CACHE=1` to bypass). Optimization 2 adds persistent 512-worker
+work-stealing scratch pools for Phase 3B/3C, reusable unified-memory stage
+buffers in a process-lifetime compiler workspace, and a zero-copy GPU
+symbol-remap (`k_cg_remap_ops_metal`) feeding Phase 3C ops directly into Phase
+3A lowering.
 
 `make -C metal bench-p3c` compiles synthetic multi-function C TUs in one GPU
 batch and compares against `/usr/bin/clang -O0 -c` compiling the same TU list
@@ -57,17 +66,23 @@ GPU shader compilation excluded:
 
 | Batch | gpucc total wall | clang `-O0 -c` (sequential/TU) | Speedup |
 |-------|------------------|--------------------------------|---------|
-| 100 TUs (500 funcs, 33k tokens) | 20.673 ms | 903.825 ms | 43.7x |
-| 500 TUs (2500 funcs, 165k tokens) | 39.740 ms | 4311.426 ms | 108.5x |
+| 100 TUs (500 funcs, 33k tokens) | **18.6 ms** | ~870 ms | ~47x |
+| 500 TUs (2500 funcs, 165k tokens) | **31.2 ms** | ~4.30 s | ~138x |
 
-Selected stage timings (500 TUs): VFS 9.110 ms wall, frontend 11.915 ms GPU /
-15.822 ms wall, decl pass 0.880 ms GPU / 3.049 ms wall, function codegen
-1.567 ms GPU / 7.059 ms wall, ARM64 lowering 0.343 ms GPU, Mach-O emit
-0.124 ms GPU, backend 2.025 ms wall. For 100 TUs: VFS 2.819 ms, frontend
-6.376 ms GPU / 10.120 ms wall, decl 1.303 ms GPU / 2.211 ms wall, function
-codegen 1.677 ms GPU / 3.303 ms wall, lowering 0.336 ms GPU, Mach-O emit
-0.198 ms GPU, backend 1.751 ms wall. Sampled output objects from both batches
-linked and executed natively on the M4 with `PASS`.
+Selected stage timings (500 TUs): VFS 8.4 ms wall, frontend 11.2 ms GPU /
+15.0 ms wall, decl pass 0.78 ms GPU / 1.26 ms wall, function codegen
+2.15 ms GPU / 2.66 ms wall, ARM64 lowering 0.21 ms GPU, Mach-O emit 0.12 ms
+GPU, backend 1.42 ms wall. For 100 TUs: VFS 2.6 ms, frontend 6.4 ms GPU /
+10.3 ms wall, decl 1.28 ms GPU / 1.65 ms wall, function codegen 1.59 ms GPU /
+2.08 ms wall, lowering 0.31 ms GPU, Mach-O emit 0.19 ms GPU, backend 1.72 ms
+wall. Sampled output objects from both batches linked and executed natively on
+the M4 with `PASS`.
+
+CLI cold-start (`./metal/build/gpucc-metal --profile tests/c99_torture.c -o
+/tmp/c99_opt && /tmp/c99_opt`) with a fresh `GPUCC_METAL_CACHE_DIR`: first run
+(archive miss, 45 archives serialized) is ~336-463 ms total process wall;
+second run (45 hits / 0 misses) is ~136-149 ms total process wall. Both emit
+`C99 TORTURE SUITE: 39 PASSED, 0 FAILED`.
 
 Reproduce with `make -C metal bench-p3c`; timings naturally vary with machine
 load and macOS version.

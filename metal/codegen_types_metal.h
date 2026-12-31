@@ -143,3 +143,21 @@ struct CgExtSym {
 static_assert(sizeof(CgExtSym) == 8, "CgExtSym layout mismatch");
 
 static constexpr uint32_t CG_JOB_SCRATCH_BYTES = 65536u;
+static constexpr uint32_t CG_MAX_WORKERS = 512u;
+
+// Per-FuncJob descriptor for the GPU-side in-place symbol remap pass.
+struct CgRemapJobDesc {
+    uint32_t op_base;
+    uint32_t num_ops;
+    uint32_t decl_map_off;
+    uint32_t decl_map_len;
+    uint32_t ro_map_off;
+    uint32_t ro_map_len;
+    uint32_t static_map_off;
+    uint32_t static_map_len;
+    uint32_t helper_map_off;
+    uint32_t ext_map_off;
+    uint32_t ext_map_len;
+    uint32_t _pad;
+};
+static_assert(sizeof(CgRemapJobDesc) == 48, "CgRemapJobDesc layout mismatch");

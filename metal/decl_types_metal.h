@@ -255,3 +255,4 @@ static_assert(sizeof(DeclTuSlice) == 148, "DeclTuSlice layout mismatch");
 // Per-TU device scratch stride (bytes). Internal layout lives in
 // gpu_decl_pass.metal and is checked by static_assert there.
 static constexpr uint32_t DECL_TU_SCRATCH_BYTES = 65536u;
+static constexpr uint32_t DECL_MAX_WORKERS = 512u;

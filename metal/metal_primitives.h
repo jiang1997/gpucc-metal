@@ -64,3 +64,6 @@ void radix_sort_pairs_u32(id<MTLBuffer> keys_in, id<MTLBuffer> keys_out,
 void radix_sort_pairs_u64(id<MTLBuffer> keys_in, id<MTLBuffer> keys_out,
                           id<MTLBuffer> vals_in, id<MTLBuffer> vals_out,
                           uint32_t n, uint32_t end_bit);
+
+// Pipeline binary-archive cache statistics (hits/misses since process start).
+void metal_binary_archive_stats(uint64_t* out_hits, uint64_t* out_misses);

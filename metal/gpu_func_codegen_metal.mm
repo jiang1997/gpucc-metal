@@ -5,16 +5,24 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 struct GpuCodegenCacheMetal {
     bool initialized = false;
     id<MTLComputePipelineState> p_codegen = nil;
+    id<MTLComputePipelineState> p_remap = nil;
+
+    // Persistent 512-worker scratch pool + work-stealing state (reused across runs).
+    MetalBuffer scratch;
+    MetalBuffer next_job_buf;
+    MetalBuffer job_order_buf;
 
     void init() {
         if (initialized) return;
         id<MTLDevice> dev = metal_device();
         id<MTLLibrary> lib = metal_load_library(dev, "gpu_func_codegen.metal");
         p_codegen = metal_make_pipeline(dev, lib, "k_func_codegen_metal");
+        p_remap = metal_make_pipeline(dev, lib, "k_cg_remap_ops_metal");
         [lib release];
         initialized = true;
     }
@@ -46,11 +54,11 @@ bool run_gpu_func_codegen_metal(
     auto t_wall0 = std::chrono::high_resolution_clock::now();
     if (out_gpu_ms) *out_gpu_ms = 0.0;
     if (out_wall_ms) *out_wall_ms = 0.0;
-    out.release();
+    out.reset_for_reuse();
 
     auto fail = [&](const std::string& msg) -> bool {
         if (out_error) *out_error = msg;
-        out.release();
+        out.reset_for_reuse();
         if (out_wall_ms) {
             auto t1 = std::chrono::high_resolution_clock::now();
             *out_wall_ms = std::chrono::duration<double, std::milli>(t1 - t_wall0).count();
@@ -113,7 +121,7 @@ bool run_gpu_func_codegen_metal(
             s.lparam_base = (uint32_t)lparam_total; s.lparam_cap = lparam_cap;
             s.rosym_base = (uint32_t)rosym_total;   s.rosym_cap = rosym_cap;
             s.extsym_base = (uint32_t)extsym_total; s.extsym_cap = extsym_cap;
-            s.scratch_base = (uint32_t)((uint64_t)jobs.size() * (uint64_t)CG_JOB_SCRATCH_BYTES);
+            s.scratch_base = 0u;
 
             op_total += op_cap;
             ro_total += ro_cap;
@@ -129,8 +137,7 @@ bool run_gpu_func_codegen_metal(
                 static_total > 0xFFFFFFF0ULL || sinit_total > 0xFFFFFFF0ULL ||
                 srel_total > 0xFFFFFFF0ULL || ltype_total > 0xFFFFFFF0ULL ||
                 lfield_total > 0xFFFFFFF0ULL || lparam_total > 0xFFFFFFF0ULL ||
-                rosym_total > 0xFFFFFFF0ULL || extsym_total > 0xFFFFFFF0ULL ||
-                (uint64_t)jobs.size() * (uint64_t)CG_JOB_SCRATCH_BYTES > 0xFFFFFFFFULL) {
+                rosym_total > 0xFFFFFFF0ULL || extsym_total > 0xFFFFFFF0ULL) {
                 return fail("codegen: arena size exceeds 32-bit offsets");
             }
             jobs.push_back(s);
@@ -164,7 +171,31 @@ bool run_gpu_func_codegen_metal(
         out.lparams.ensure(dev, (size_t)lparam_total * sizeof(FuncParamRec));
         out.rosyms.ensure(dev, (size_t)rosym_total * sizeof(CgLocalRoSym));
         out.extsyms.ensure(dev, (size_t)extsym_total * sizeof(CgExtSym));
-        out.scratch.ensure(dev, (size_t)num_jobs * (size_t)CG_JOB_SCRATCH_BYTES);
+
+        // Persistent 512-worker scratch pool + work-stealing order.
+        C.scratch.ensure(dev, (size_t)CG_MAX_WORKERS * (size_t)CG_JOB_SCRATCH_BYTES);
+        C.next_job_buf.ensure(dev, 16u);
+        C.job_order_buf.ensure(dev, (size_t)num_jobs * sizeof(uint32_t));
+
+        // O(N) 16-bucket counting pass by log2(ntok), descending (largest first).
+        std::vector<uint32_t> job_order(num_jobs);
+        {
+            std::vector<uint32_t> buckets[16];
+            for (uint32_t j = 0u; j < num_jobs; j++) {
+                uint32_t ntok = jobs[j].body_end - jobs[j].body_start + 1u;
+                uint32_t b = 0u;
+                if (ntok > 0u) b = 31u - (uint32_t)__builtin_clz(ntok);
+                if (b > 15u) b = 15u;
+                buckets[b].push_back(j);
+            }
+            size_t pos = 0u;
+            for (int b = 15; b >= 0; b--) {
+                for (uint32_t j : buckets[b]) job_order[pos++] = j;
+            }
+        }
+        memcpy(C.job_order_buf.raw(), job_order.data(), (size_t)num_jobs * sizeof(uint32_t));
+        memset(C.next_job_buf.raw(), 0, 16u);
+        uint32_t num_workers = std::min<uint32_t>(num_jobs, CG_MAX_WORKERS);
 
         id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -196,10 +227,12 @@ bool run_gpu_func_codegen_metal(
         [enc setBuffer:out.lparams.buf offset:0 atIndex:24];
         [enc setBuffer:out.rosyms.buf offset:0 atIndex:25];
         [enc setBuffer:out.extsyms.buf offset:0 atIndex:26];
-        [enc setBuffer:out.scratch.buf offset:0 atIndex:27];
+        [enc setBuffer:C.scratch.buf offset:0 atIndex:27];
         [enc setBytes:&num_jobs length:sizeof(uint32_t) atIndex:28];
+        [enc setBuffer:C.job_order_buf.buf offset:0 atIndex:29];
+        [enc setBuffer:C.next_job_buf.buf offset:0 atIndex:30];
         uint32_t tx = 64u;
-        [enc dispatchThreadgroups:MTLSizeMake(cg_ceil_div(num_jobs, tx), 1, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(cg_ceil_div(num_workers, tx), 1, 1)
               threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
         [enc endEncoding];
         double gpu_ms = metal_commit_wait(cb);
@@ -237,6 +270,72 @@ bool run_gpu_func_codegen_metal(
     if (out_wall_ms) {
         auto t1 = std::chrono::high_resolution_clock::now();
         *out_wall_ms = std::chrono::duration<double, std::milli>(t1 - t_wall0).count();
+    }
+    return true;
+}
+
+bool run_gpu_cg_remap_ops_metal(
+    const MetalFuncCodegenOutput& cgout,
+    const CgRemapJobDesc* job_descs,
+    uint32_t num_jobs,
+    const uint32_t* decl_map, uint32_t decl_map_len,
+    const uint32_t* ro_map, uint32_t ro_map_len,
+    const uint32_t* static_map, uint32_t static_map_len,
+    const uint32_t* helper_map, uint32_t helper_map_len,
+    const uint32_t* ext_map, uint32_t ext_map_len,
+    MetalBuffer& b_jobs, MetalBuffer& b_decl, MetalBuffer& b_ro,
+    MetalBuffer& b_static, MetalBuffer& b_helper, MetalBuffer& b_ext,
+    MetalBuffer& b_err,
+    double* out_gpu_ms,
+    std::string* out_error)
+{
+    if (out_gpu_ms) *out_gpu_ms = 0.0;
+    if (num_jobs == 0u) return true;
+    if (!cgout.ops.buf) {
+        if (out_error) *out_error = "cg remap: codegen ops buffer is nil";
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(metal_global_mutex());
+    @autoreleasepool {
+        GpuCodegenCacheMetal& C = cg_cache();
+        id<MTLDevice> dev = metal_device();
+        auto upload = [&](MetalBuffer& b, const uint32_t* data, uint32_t count) {
+            size_t bytes = (size_t)count * sizeof(uint32_t);
+            b.ensure(dev, bytes ? bytes : 16u);
+            if (bytes && data) memcpy(b.raw(), data, bytes);
+        };
+        b_jobs.ensure(dev, (size_t)num_jobs * sizeof(CgRemapJobDesc));
+        memcpy(b_jobs.raw(), job_descs, (size_t)num_jobs * sizeof(CgRemapJobDesc));
+        upload(b_decl, decl_map, decl_map_len);
+        upload(b_ro, ro_map, ro_map_len);
+        upload(b_static, static_map, static_map_len);
+        upload(b_helper, helper_map, helper_map_len);
+        upload(b_ext, ext_map, ext_map_len);
+        b_err.ensure(dev, 16u);
+        memset(b_err.raw(), 0, 16u);
+
+        id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:C.p_remap];
+        [enc setBuffer:b_jobs.buf offset:0 atIndex:0];
+        [enc setBuffer:b_decl.buf offset:0 atIndex:1];
+        [enc setBuffer:b_ro.buf offset:0 atIndex:2];
+        [enc setBuffer:b_static.buf offset:0 atIndex:3];
+        [enc setBuffer:b_helper.buf offset:0 atIndex:4];
+        [enc setBuffer:b_ext.buf offset:0 atIndex:5];
+        [enc setBuffer:cgout.ops.buf offset:0 atIndex:6];
+        [enc setBuffer:b_err.buf offset:0 atIndex:7];
+        [enc setBytes:&num_jobs length:sizeof(uint32_t) atIndex:8];
+        uint32_t tx = 64u;
+        [enc dispatchThreadgroups:MTLSizeMake(cg_ceil_div(num_jobs, tx), 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+        [enc endEncoding];
+        double gpu_ms = metal_commit_wait(cb);
+        if (out_gpu_ms) *out_gpu_ms = gpu_ms;
+        if (b_err.ptr<uint32_t>()[0] != 0u) {
+            if (out_error) *out_error = "cg remap: unresolved tagged symbol";
+            return false;
+        }
     }
     return true;
 }

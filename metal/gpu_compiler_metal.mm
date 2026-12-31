@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <mutex>
 #include <unistd.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -29,6 +30,42 @@ static std::string gpucc_real_abs(const std::string& p) {
 
 static uint32_t gpucc_max_u32(uint32_t a, uint32_t b) { return (a > b) ? a : b; }
 
+// ============================================================
+// Process-lifetime reusable compiler workspace
+// ============================================================
+// One unified-memory arena per stage is allocated once and reused by every
+// gpucc_compile_metal call (zero per-call MTLBuffer alloc/dealloc churn).
+struct GpuCompilerWorkspace {
+    MetalTokenStreamSoA ts;
+    MetalBuffer d_tus;
+    MetalDeclOutput decl;
+    MetalFuncCodegenOutput cgout;
+    // Flat GPU remap tables (persist across compiles).
+    MetalBuffer remap_jobs;
+    MetalBuffer remap_decl;
+    MetalBuffer remap_ro;
+    MetalBuffer remap_static;
+    MetalBuffer remap_helper;
+    MetalBuffer remap_ext;
+    MetalBuffer remap_err;
+};
+
+static std::mutex& gpucc_ws_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static GpuCompilerWorkspace& gpucc_ws() {
+    static GpuCompilerWorkspace* ws = new GpuCompilerWorkspace();
+    return *ws;
+}
+
+// Resets observable token-stream sizes while retaining all MTLBuffers.
+static void gpucc_ts_reset_keep_buffers(MetalTokenStreamSoA& ts) {
+    ts.src_size = 0;
+    ts.total_tokens = 0;
+}
+
 bool gpucc_compile_metal(
     const GpuccCompileOptions& opts,
     MetalMachoOutput& out_macho,
@@ -47,6 +84,9 @@ bool gpucc_compile_metal(
         return false;
     };
     if (opts.input_files.empty()) return fail("gpucc: no input files");
+
+    std::lock_guard<std::mutex> ws_lk(gpucc_ws_mutex());
+    GpuCompilerWorkspace& ws = gpucc_ws();
 
     // ---------------- Stage 1: Host VFS ----------------
     auto t_vfs0 = std::chrono::high_resolution_clock::now();
@@ -77,26 +117,17 @@ bool gpucc_compile_metal(
         prof.vfs_ms = std::chrono::duration<double, std::milli>(t_vfs1 - t_vfs0).count();
     }
 
-    // ---------------- TU descriptors ----------------
-    MetalTokenStreamSoA ts;
-    id<MTLBuffer> d_tus = nil;
-    MetalDeclOutput decl;
-    MetalFuncCodegenOutput cgout;
+    // ---------------- Reused stage outputs ----------------
+    MetalTokenStreamSoA& ts = ws.ts;
+    gpucc_ts_reset_keep_buffers(ts);
+    MetalDeclOutput& decl = ws.decl;
+    MetalFuncCodegenOutput& cgout = ws.cgout;
     bool ok = false;
-
-    // RAII cleanup of frontend-owned resources.
-    struct Cleanup {
-        MetalTokenStreamSoA* ts;
-        id<MTLBuffer>* d_tus;
-        ~Cleanup() {
-            if (ts) metal_ts_release(*ts);
-            if (d_tus && *d_tus) [*d_tus release];
-        }
-    } cleanup{&ts, &d_tus};
 
     @autoreleasepool {
         size_t bytes = (size_t)num_tus * sizeof(TuDesc);
-        d_tus = [metal_device() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        ws.d_tus.ensure(metal_device(), bytes);
+        id<MTLBuffer> d_tus = ws.d_tus.buf;
         if (!d_tus) return fail("gpucc: failed to allocate TU descriptor buffer");
         TuDesc* td = (TuDesc*)[d_tus contents];
         memset(td, 0, bytes);
@@ -129,7 +160,7 @@ bool gpucc_compile_metal(
             prof.total_ir_ops += (uint64_t)cgout.jobs()[i].num_ops;
         }
 
-        // ---------------- Stage 5: Merge + GPU Lowering/Mach-O (3A) ----------------
+        // ---------------- Stage 5: Merge + GPU remap + Lowering/Mach-O (3A) ----------------
         const CgJobSlice* hjobs = cgout.jobs();
         const uint8_t* ro_blob = cgout.ro.ptr<uint8_t>();
         const uint8_t* sinit_blob = cgout.sinit.ptr<uint8_t>();
@@ -139,6 +170,47 @@ bool gpucc_compile_metal(
         const CgExtSym* hext = cgout.extsyms.ptr<CgExtSym>();
 
         GpuArm64Builder builder;
+
+        // Pre-reserve builder vectors from decl + job totals so Stage 5 never
+        // reallocates metadata vectors.
+        uint64_t sum_ro_syms = 0u, sum_static = 0u, sum_ro_bytes = 0u;
+        uint64_t sum_static_bytes = 0u, sum_ext = 0u;
+        for (uint32_t ji = 0u; ji < cgout.num_jobs; ji++) {
+            const CgJobSlice& js = hjobs[ji];
+            sum_ro_syms += (uint64_t)js.num_ro_syms;
+            sum_static += (uint64_t)js.num_static_vars;
+            sum_ext += (uint64_t)js.num_ext_syms;
+            sum_ro_bytes += (uint64_t)js.ro_size;
+            for (uint32_t k = 0u; k < js.num_static_vars; k++) {
+                CgStaticVar sv = hstatics[js.static_base + k];
+                sum_static_bytes += (uint64_t)(sv.size ? sv.size : 1u) + 16u;
+            }
+        }
+        builder.in.syms.reserve((size_t)((uint64_t)decl.total_syms + sum_ro_syms +
+                                         sum_static + sum_ext +
+                                         4ULL * (uint64_t)num_tus + 64ULL));
+        builder.in.funcs.reserve(cgout.num_jobs);
+        builder.in.const_blob.reserve((size_t)((uint64_t)decl.total_rodata_bytes +
+                                               sum_ro_bytes + 64ULL));
+        builder.in.data_blob.reserve((size_t)((uint64_t)decl.total_data_bytes +
+                                              sum_static_bytes + 64ULL));
+        builder.in.sym_names.reserve(builder.in.syms.capacity() * 32u + 64u);
+
+        std::vector<CgRemapJobDesc> remap_jobs(cgout.num_jobs);
+        std::vector<uint32_t> decl_map_flat, ro_map_flat, static_map_flat;
+        std::vector<uint32_t> helper_map_flat, ext_map_flat;
+        decl_map_flat.reserve((size_t)decl.total_syms + 16u);
+        ro_map_flat.reserve((size_t)sum_ro_syms + 16u);
+        static_map_flat.reserve((size_t)sum_static + 16u);
+        helper_map_flat.reserve((size_t)num_tus * CG_HELPER_COUNT + 16u);
+        ext_map_flat.reserve((size_t)sum_ext + 16u);
+
+        std::vector<uint32_t> ro_sym_ids;
+        std::vector<uint32_t> static_sym_ids;
+        std::vector<uint32_t> static_data_off;
+        std::vector<uint8_t> static_is_data;
+        std::vector<uint8_t> static_init_tmp;
+
         for (uint32_t tu = 0; tu < num_tus && ok != true; tu++) {
             builder.begin_tu();
             uint32_t bss_size = 0u;
@@ -149,10 +221,16 @@ bool gpucc_compile_metal(
             uint32_t bss_al = gpucc_max_u32(8u, dsl.bss_max_align);
             uint32_t cur_bss = bss_size;
 
+            uint32_t tu_decl_map_off = (uint32_t)decl_map_flat.size();
+            uint32_t tu_decl_map_len = (uint32_t)map.size();
+            decl_map_flat.insert(decl_map_flat.end(), map.begin(), map.end());
+
             uint32_t tu_sym_start_before = builder.tu_sym_start;
             uint32_t helper_ids[CG_HELPER_COUNT];
             for (uint32_t h = 0; h < CG_HELPER_COUNT; h++) helper_ids[h] = UINT32_MAX;
             const char* helper_names[CG_HELPER_COUNT] = { "memcpy", "memset", "memmove", "memcmp" };
+            uint32_t tu_helper_map_off = (uint32_t)helper_map_flat.size();
+            for (uint32_t h = 0; h < CG_HELPER_COUNT; h++) helper_map_flat.push_back(UINT32_MAX);
 
             auto find_or_add_extern = [&](const char* name) -> uint32_t {
                 size_t nl = strlen(name);
@@ -179,7 +257,6 @@ bool gpucc_compile_metal(
                 if (js.ro_size > 0u) {
                     ro_const_off = builder.add_const_bytes(ro_blob + js.ro_base, js.ro_size);
                 }
-                std::vector<uint32_t> ro_sym_ids;
                 ro_sym_ids.resize(js.num_ro_syms);
                 for (uint32_t k = 0u; k < js.num_ro_syms; k++) {
                     CgLocalRoSym rs = hrosyms[js.rosym_base + k];
@@ -192,10 +269,14 @@ bool gpucc_compile_metal(
                                                    OBJ_LINK_LOCAL, false,
                                                    ro_const_off + rs.ro_off);
                 }
+                uint32_t ro_map_off = (uint32_t)ro_map_flat.size();
+                uint32_t ro_map_len = (uint32_t)ro_sym_ids.size();
+                ro_map_flat.insert(ro_map_flat.end(), ro_sym_ids.begin(), ro_sym_ids.end());
+
                 // --- static locals ---
-                std::vector<uint32_t> static_sym_ids(js.num_static_vars, UINT32_MAX);
-                std::vector<uint32_t> static_data_off(js.num_static_vars, 0u);
-                std::vector<uint8_t> static_is_data(js.num_static_vars, 0u);
+                static_sym_ids.assign(js.num_static_vars, UINT32_MAX);
+                static_data_off.assign(js.num_static_vars, 0u);
+                static_is_data.assign(js.num_static_vars, 0u);
                 for (uint32_t k = 0u; k < js.num_static_vars; k++) {
                     CgStaticVar sv = hstatics[js.static_base + k];
                     uint32_t sz = sv.size ? sv.size : 1u;
@@ -207,13 +288,13 @@ bool gpucc_compile_metal(
                         if (sv.init_off + sv.init_len > js.sinit_size) {
                             return fail("gpucc: static initializer out of range");
                         }
-                        std::vector<uint8_t> tmp((size_t)sz, 0u);
+                        static_init_tmp.assign((size_t)sz, 0u);
                         uint32_t cp = sv.init_len;
                         if (cp > sz) cp = sz;
                         if (cp > 0u) {
-                            memcpy(tmp.data(), sinit_blob + js.sinit_base + sv.init_off, cp);
+                            memcpy(static_init_tmp.data(), sinit_blob + js.sinit_base + sv.init_off, cp);
                         }
-                        uint32_t off = builder.add_data_bytes(tmp.data(), sz, al);
+                        uint32_t off = builder.add_data_bytes(static_init_tmp.data(), sz, al);
                         static_data_off[k] = off;
                         static_is_data[k] = 1u;
                         if (al > data_al) data_al = al;
@@ -231,16 +312,22 @@ bool gpucc_compile_metal(
                                                             OBJ_LINK_LOCAL, false, off);
                     }
                 }
-                // --- implicit extern helper symbols ---
+                uint32_t static_map_off = (uint32_t)static_map_flat.size();
+                uint32_t static_map_len = (uint32_t)static_sym_ids.size();
+                static_map_flat.insert(static_map_flat.end(), static_sym_ids.begin(), static_sym_ids.end());
+
+                // --- implicit extern helper symbols: validate names ---
+                uint32_t ext_map_off = (uint32_t)ext_map_flat.size();
                 for (uint32_t k = 0u; k < js.num_ext_syms; k++) {
                     CgExtSym ex = hext[js.extsym_base + k];
                     if ((uint64_t)ex.name_off + ex.name_len > (uint64_t)ts.src_size)
                         return fail("gpucc: ext sym name out of range");
-                    // not emitted by current codegen
-                    (void)ex;
+                    ext_map_flat.push_back(UINT32_MAX);
                 }
-                // --- resolve tagged symbols in IR ops ---
-                auto resolve_aux = [&](uint32_t aux, bool* okr) -> uint32_t {
+                uint32_t ext_map_len = js.num_ext_syms;
+
+                // --- helper for host-side sreloc resolution ---
+                auto resolve_aux_host = [&](uint32_t aux, bool* okr) -> uint32_t {
                     uint32_t tag = aux & CG_SYM_TAG_MASK;
                     uint32_t idx = aux & CG_SYM_INDEX_MASK;
                     if (tag == CG_SYM_DECL_BASE) {
@@ -255,7 +342,6 @@ bool gpucc_compile_metal(
                         if (idx >= static_sym_ids.size()) { *okr = false; return 0; }
                         return static_sym_ids[idx];
                     }
-                    // helper or block-scope extern symbol
                     if (idx < CG_HELPER_COUNT) {
                         if (helper_ids[idx] == UINT32_MAX) {
                             helper_ids[idx] = find_or_add_extern(helper_names[idx]);
@@ -264,61 +350,109 @@ bool gpucc_compile_metal(
                     }
                     uint32_t exi = idx - CG_HELPER_COUNT;
                     if (exi >= js.num_ext_syms) { *okr = false; return 0; }
-                    {
-                        CgExtSym ex = hext[js.extsym_base + exi];
-                        if ((uint64_t)ex.name_off + ex.name_len > (uint64_t)ts.src_size) {
-                            *okr = false; return 0;
-                        }
-                        std::string exname(ts.d_src + ex.name_off, ex.name_len);
-                        return find_or_add_extern(exname.c_str());
+                    CgExtSym ex = hext[js.extsym_base + exi];
+                    if ((uint64_t)ex.name_off + ex.name_len > (uint64_t)ts.src_size) {
+                        *okr = false; return 0;
                     }
+                    std::string exname(ts.d_src + ex.name_off, ex.name_len);
+                    return find_or_add_extern(exname.c_str());
                 };
-                if (js.num_ops > js.op_cap) return fail("gpucc: job op count exceeds cap");
-                std::vector<Arm64IrOp> ops(js.num_ops);
-                if (js.num_ops > 0u) {
-                    memcpy(ops.data(), cgout.ops.ptr<Arm64IrOp>() + js.op_base,
-                           (size_t)js.num_ops * sizeof(Arm64IrOp));
-                }
-                for (uint32_t oi = 0u; oi < js.num_ops; oi++) {
-                    Arm64IrOp& o = ops[oi];
-                    if (o.op == (uint8_t)A64_IR_BL_SYM ||
-                        o.op == (uint8_t)A64_IR_ADDR_SYM ||
-                        o.op == (uint8_t)A64_IR_ADDR_GOT) {
-                        bool okr = true;
-                        uint32_t naux = resolve_aux(o.aux, &okr);
-                        if (!okr) {
-                            char eb[128];
-                            snprintf(eb, sizeof(eb), "gpucc: unresolved tagged symbol tu=%u job=%u op=%u aux=0x%x",
-                                     tu, ji, (unsigned)o.op, o.aux);
-                            return fail(eb);
-                        }
-                        o.aux = naux;
-                    }
-                }
-                // --- static initializer relocations ---
+
+                // --- static initializer relocations (host) ---
                 for (uint32_t r = 0u; r < js.num_srelocs; r++) {
                     CgSReloc sr = hsrel[js.srel_base + r];
                     if (sr.static_idx >= js.num_static_vars) return fail("gpucc: sreloc static idx");
                     if (!static_is_data[sr.static_idx]) return fail("gpucc: sreloc into bss");
                     bool okr = true;
-                    uint32_t target = resolve_aux(sr.sym_aux, &okr);
+                    uint32_t target = resolve_aux_host(sr.sym_aux, &okr);
                     if (!okr) return fail("gpucc: unresolved sreloc symbol");
                     builder.add_data_reloc(static_data_off[sr.static_idx] + sr.slot_off,
                                            target, sr.addend);
                 }
-                // --- add function ---
+
+                if (js.num_ops > js.op_cap) return fail("gpucc: job op count exceeds cap");
+
+                // --- Scan op symbol refs to populate GPU remap helper/ext tables ---
+                const Arm64IrOp* jops = cgout.ops.ptr<Arm64IrOp>() + js.op_base;
+                for (uint32_t oi = 0u; oi < js.num_ops; oi++) {
+                    const Arm64IrOp& o = jops[oi];
+                    if (o.op != (uint8_t)A64_IR_BL_SYM &&
+                        o.op != (uint8_t)A64_IR_ADDR_SYM &&
+                        o.op != (uint8_t)A64_IR_ADDR_GOT) continue;
+                    uint32_t tag = o.aux & CG_SYM_TAG_MASK;
+                    uint32_t idx = o.aux & CG_SYM_INDEX_MASK;
+                    if (tag != CG_SYM_HELPER_TAG) continue;
+                    if (idx < CG_HELPER_COUNT) {
+                        if (helper_ids[idx] == UINT32_MAX) {
+                            helper_ids[idx] = find_or_add_extern(helper_names[idx]);
+                        }
+                    } else {
+                        uint32_t exi = idx - CG_HELPER_COUNT;
+                        if (exi < js.num_ext_syms && ext_map_flat[ext_map_off + exi] == UINT32_MAX) {
+                            CgExtSym ex = hext[js.extsym_base + exi];
+                            std::string exname(ts.d_src + ex.name_off, ex.name_len);
+                            ext_map_flat[ext_map_off + exi] = find_or_add_extern(exname.c_str());
+                        }
+                    }
+                }
+
+                // --- add function (IR ops stay in cgout.ops; remapped on GPU) ---
                 if (js.sym_idx >= map.size() || map[js.sym_idx] == UINT32_MAX) {
                     return fail("gpucc: function symbol map missing");
                 }
-                builder.add_func(map[js.sym_idx], js.num_labels, ops);
+                builder.add_func_external(map[js.sym_idx], js.num_labels, js.op_base, js.num_ops);
+
+                CgRemapJobDesc& rd = remap_jobs[ji];
+                rd.op_base = js.op_base;
+                rd.num_ops = js.num_ops;
+                rd.decl_map_off = tu_decl_map_off;
+                rd.decl_map_len = tu_decl_map_len;
+                rd.ro_map_off = ro_map_off;
+                rd.ro_map_len = ro_map_len;
+                rd.static_map_off = static_map_off;
+                rd.static_map_len = static_map_len;
+                rd.helper_map_off = tu_helper_map_off;
+                rd.ext_map_off = ext_map_off;
+                rd.ext_map_len = ext_map_len;
+                rd._pad = 0u;
+            }
+            for (uint32_t h = 0; h < CG_HELPER_COUNT; h++) {
+                helper_map_flat[tu_helper_map_off + h] = helper_ids[h];
             }
             builder.set_section_aligns(const_al, data_al, bss_al);
             builder.end_tu(cur_bss);
         }
 
+        // GPU-side in-place symbol remap on cgout.ops (zero CPU ops copy).
+        if (cgout.num_jobs > 0u) {
+            double remap_gpu = 0.0;
+            std::string rerr;
+            if (!run_gpu_cg_remap_ops_metal(
+                    cgout, remap_jobs.data(), cgout.num_jobs,
+                    decl_map_flat.empty() ? nullptr : decl_map_flat.data(),
+                    (uint32_t)decl_map_flat.size(),
+                    ro_map_flat.empty() ? nullptr : ro_map_flat.data(),
+                    (uint32_t)ro_map_flat.size(),
+                    static_map_flat.empty() ? nullptr : static_map_flat.data(),
+                    (uint32_t)static_map_flat.size(),
+                    helper_map_flat.empty() ? nullptr : helper_map_flat.data(),
+                    (uint32_t)helper_map_flat.size(),
+                    ext_map_flat.empty() ? nullptr : ext_map_flat.data(),
+                    (uint32_t)ext_map_flat.size(),
+                    ws.remap_jobs, ws.remap_decl, ws.remap_ro, ws.remap_static,
+                    ws.remap_helper, ws.remap_ext, ws.remap_err,
+                    &remap_gpu, &rerr)) {
+                return fail("gpucc: " + rerr);
+            }
+        }
+
         double lower_gpu = 0.0, macho_gpu = 0.0, backend_wall = 0.0;
-        if (!run_gpu_arm64_macho_metal(builder.in, out_macho,
-                                       &lower_gpu, &macho_gpu, &backend_wall, &err)) {
+        uint32_t external_ops_count = cgout.ops.buf
+            ? (uint32_t)(cgout.ops.cap / sizeof(Arm64IrOp))
+            : 0u;
+        if (!run_gpu_arm64_macho_metal_direct(builder.in, cgout.ops.buf,
+                                              external_ops_count, true, out_macho,
+                                              &lower_gpu, &macho_gpu, &backend_wall, &err)) {
             return fail("gpucc: " + err);
         }
         prof.lower_gpu_ms = lower_gpu;

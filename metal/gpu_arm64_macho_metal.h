@@ -111,6 +111,23 @@ struct GpuArm64Builder {
         return fi;
     }
 
+    // Registers a function whose IR ops already live in an external buffer
+    // (e.g. the GPU codegen arena) at [ir_start, ir_start + ir_count).
+    uint32_t add_func_external(uint32_t sym_idx, uint32_t num_labels,
+                               uint32_t ir_start, uint32_t ir_count)
+    {
+        ObjFuncInput f;
+        f.tu_id = cur_tu_id();
+        f.sym_idx = sym_idx;
+        f.ir_start = ir_start;
+        f.ir_count = ir_count;
+        f.num_labels = num_labels;
+        in.funcs.push_back(f);
+        uint32_t fi = (uint32_t)in.funcs.size() - 1;
+        if (sym_idx < (uint32_t)in.syms.size()) in.syms[sym_idx].func_idx = fi;
+        return fi;
+    }
+
     uint32_t add_const_bytes(const void* data, uint32_t len) {
         uint32_t off = (uint32_t)(in.const_blob.size() - tu_const_start);
         const uint8_t* p = (const uint8_t*)data;
@@ -238,6 +255,21 @@ struct MetalMachoOutput {
 // layout+emit GPU ms, end-to-end wall ms.
 bool run_gpu_arm64_macho_metal(
     const GpuArm64Input& in,
+    MetalMachoOutput& out,
+    double* out_lower_gpu_ms = nullptr,
+    double* out_macho_gpu_ms = nullptr,
+    double* out_wall_ms = nullptr,
+    std::string* out_error = nullptr);
+
+// Zero-copy variant: when external_ops_buf != nil, ops are read directly from
+// that unified-memory MTLBuffer (in-place remapped by k_cg_remap_ops_metal)
+// instead of copying in.ops. ObjFuncInput.ir_start/ir_count index directly
+// into external_ops_buf and may be non-contiguous across jobs.
+bool run_gpu_arm64_macho_metal_direct(
+    const GpuArm64Input& in,
+    id<MTLBuffer> external_ops_buf,
+    uint32_t external_ops_count,
+    bool skip_ops_host_validation,
     MetalMachoOutput& out,
     double* out_lower_gpu_ms = nullptr,
     double* out_macho_gpu_ms = nullptr,

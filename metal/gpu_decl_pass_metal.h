@@ -19,6 +19,21 @@ struct MetalDeclOutput {
     MetalDeclOutput(const MetalDeclOutput&) = delete;
     MetalDeclOutput& operator=(const MetalDeclOutput&) = delete;
 
+    // Resets observable counts/vectors while keeping all MTLBuffers alive for
+    // reuse by the next run (avoids per-call unified-memory allocation/page faults).
+    void reset_for_reuse() {
+        num_tus = 0;
+        max_type_cap = 0;
+        total_types = 0;
+        total_fields = 0;
+        total_params = 0;
+        total_syms = 0;
+        total_rodata_bytes = 0;
+        total_data_bytes = 0;
+        total_data_relocs = 0;
+        total_func_jobs = 0;
+    }
+
     void release() {
         tu_slices.release();
         types.release();

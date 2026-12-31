@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 
 #ifndef METAL_SRC_DIR
 #define METAL_SRC_DIR "."
@@ -755,6 +756,193 @@ int main(void) {
 }
 
 // ============================================================
+// Test 9: MTLBinaryArchive disk pipeline cache
+// ============================================================
+static int count_metallib_files(const std::string& dir) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return 0;
+    int count = 0;
+    struct dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+        std::string name = e->d_name;
+        if (name.size() > 13 &&
+            name.compare(name.size() - 13, 13, ".metallib.bin") == 0) count++;
+    }
+    closedir(d);
+    return count;
+}
+
+static bool parse_cache_stats(const std::string& out,
+                              unsigned long long* hits,
+                              unsigned long long* misses) {
+    const char* p = strstr(out.c_str(), "pipeline cache:");
+    if (!p) return false;
+    unsigned long long h = 0, m = 0;
+    if (sscanf(p, "pipeline cache: %llu hits, %llu misses", &h, &m) != 2) return false;
+    if (hits) *hits = h;
+    if (misses) *misses = m;
+    return true;
+}
+
+static void run_test9_binary_archive_cache() {
+    printf("\n=== Test 9: MTLBinaryArchive disk pipeline cache ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string cache_dir = wd + "/pipe_cache";
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+    std::string src = std::string(GPUCC_REPO_DIR) + "/tests/c99_torture.c";
+    std::string exe1 = wd + "/torture_miss";
+    std::string exe2 = wd + "/torture_hit";
+
+    // First child invocation: fresh cache dir -> misses + archive files created.
+    CmdResult c1 = run_cmd("env GPUCC_METAL_CACHE_DIR=" + sh_quote(cache_dir) + " " +
+                           sh_quote(cli) + " --profile " + sh_quote(src) +
+                           " -o " + sh_quote(exe1) + " 2>&1");
+    check(c1.exit_code == 0, "t9: first CLI run exit 0: " + c1.output);
+    int nfiles = count_metallib_files(cache_dir);
+    check(nfiles > 0, "t9: archive files created in cache dir (got " +
+                      std::to_string(nfiles) + ")");
+    unsigned long long h1 = 0, m1 = 0;
+    bool p1 = parse_cache_stats(c1.output, &h1, &m1);
+    check(p1 && m1 > 0, "t9: first CLI run has archive misses (hits=" +
+                        std::to_string(h1) + " misses=" + std::to_string(m1) + ")");
+    if (c1.exit_code == 0) {
+        CmdResult r1 = run_cmd(sh_quote(exe1) + " 2>&1");
+        check(r1.exit_code == 0, "t9: first binary exit 0: " + r1.output);
+        check(r1.output.find("39 PASSED, 0 FAILED") != std::string::npos,
+              "t9: first binary 39 PASSED, 0 FAILED");
+    }
+
+    // Second child invocation: same cache dir -> all hits, no misses.
+    CmdResult c2 = run_cmd("env GPUCC_METAL_CACHE_DIR=" + sh_quote(cache_dir) + " " +
+                           sh_quote(cli) + " --profile " + sh_quote(src) +
+                           " -o " + sh_quote(exe2) + " 2>&1");
+    check(c2.exit_code == 0, "t9: second CLI run exit 0: " + c2.output);
+    unsigned long long h2 = 0, m2 = 0;
+    bool p2 = parse_cache_stats(c2.output, &h2, &m2);
+    check(p2 && h2 > 0 && m2 == 0,
+          "t9: second CLI run all cache hits (hits=" + std::to_string(h2) +
+          " misses=" + std::to_string(m2) + ")");
+    if (c2.exit_code == 0) {
+        CmdResult r2 = run_cmd(sh_quote(exe2) + " 2>&1");
+        check(r2.exit_code == 0, "t9: second binary exit 0: " + r2.output);
+        check(r2.output.find("39 PASSED, 0 FAILED") != std::string::npos,
+              "t9: second binary 39 PASSED, 0 FAILED");
+    }
+
+    // GPUCC_METAL_NO_CACHE=1 bypasses archive creation cleanly.
+    std::string nocache_dir = wd + "/nocache";
+    std::string exe3 = wd + "/torture_nocache";
+    CmdResult c3 = run_cmd("env GPUCC_METAL_NO_CACHE=1 GPUCC_METAL_CACHE_DIR=" +
+                           sh_quote(nocache_dir) + " " + sh_quote(cli) +
+                           " --profile " + sh_quote(src) + " -o " + sh_quote(exe3) + " 2>&1");
+    check(c3.exit_code == 0, "t9: NO_CACHE run exit 0: " + c3.output);
+    check(count_metallib_files(nocache_dir) == 0,
+          "t9: NO_CACHE creates no archive files");
+    unsigned long long h3 = 0, m3 = 0;
+    bool p3 = parse_cache_stats(c3.output, &h3, &m3);
+    check(p3 && h3 == 0 && m3 == 0, "t9: NO_CACHE reports 0 hits/misses");
+    if (g_fail == fails_before)
+        printf("  Test 9: PASS (%d archive files, miss then all-hit, NO_CACHE bypass)\n", nfiles);
+}
+
+// ============================================================
+// Test 10: Persistent 512-worker pool stress (>512 jobs & >512 TUs)
+// ============================================================
+static void run_test10_pool_stress() {
+    printf("\n=== Test 10: Persistent 512-worker pool stress (525 TUs / 1051 funcs) ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    const int kTus = 525;
+    std::vector<std::string> files;
+    for (int i = 0; i < kTus; i++) {
+        char nam[32];
+        snprintf(nam, sizeof(nam), "/pool_%04d.c", i);
+        std::string path = wd + nam;
+        char body[1024];
+        if (i == 0) {
+            snprintf(body, sizeof(body),
+                "#include <stdio.h>\n"
+                "int f_%d(int x) { return x + %d; }\n"
+                "int g_%d(int x) { return f_%d(x) * 2 + %d; }\n"
+                "extern int g_524(int x);\n"
+                "extern int g_100(int x);\n"
+                "int main(void) {\n"
+                "    int a = g_524(10);\n"
+                "    int b = g_100(7);\n"
+                "    if (a != 1592 || b != 314) return 1;\n"
+                "    printf(\"POOL525 ok a=%%d b=%%d\\n\", a, b);\n"
+                "    return 0;\n"
+                "}\n", i, i, i, i, i);
+        } else {
+            snprintf(body, sizeof(body),
+                "int f_%d(int x) { return x + %d; }\n"
+                "int g_%d(int x) { return f_%d(x) * 2 + %d; }\n",
+                i, i, i, i, i);
+        }
+        check(write_text(path, body), "t10: write pool TU");
+        files.push_back(path);
+    }
+
+    GpuccCompileOptions opts;
+    opts.input_files = files;
+    opts.include_dirs = default_inc_dirs();
+    opts.compile_only = true;
+
+    MetalMachoOutput mo1, mo2;
+    GpuccProfile prof1, prof2;
+    std::string err1, err2;
+    bool ok1 = gpucc_compile_metal(opts, mo1, &prof1, &err1);
+    check(ok1, "t10: first 525-TU compile ok: " + err1);
+    bool ok2 = gpucc_compile_metal(opts, mo2, &prof2, &err2);
+    check(ok2, "t10: reused-workspace 525-TU compile ok: " + err2);
+    if (!ok1 || !ok2) return;
+
+    check(prof1.num_tus == (uint32_t)kTus && mo1.num_tus == (uint32_t)kTus,
+          "t10: 525 TUs emitted (got " + std::to_string(prof1.num_tus) + ")");
+    check(prof1.num_funcs == 2u * (uint32_t)kTus + 1u,
+          "t10: 1051 func jobs (> CG_MAX_WORKERS=512, got " +
+          std::to_string(prof1.num_funcs) + ")");
+    check(prof2.num_funcs == prof1.num_funcs && prof2.total_obj_bytes == prof1.total_obj_bytes,
+          "t10: second compile matches first");
+
+    // Deterministic output across workspace reuse.
+    bool same_last = false;
+    if (mo2.obj_size((uint32_t)kTus - 1u) == mo1.obj_size((uint32_t)kTus - 1u)) {
+        same_last = memcmp(mo2.obj_ptr((uint32_t)kTus - 1u),
+                           mo1.obj_ptr((uint32_t)kTus - 1u),
+                           mo1.obj_size((uint32_t)kTus - 1u)) == 0;
+    }
+    check(same_last, "t10: last TU object bytes identical across workspace reuse");
+
+    std::vector<std::string> objs;
+    bool wrote_all = true;
+    for (int i = 0; i < kTus; i++) {
+        char nam[32];
+        snprintf(nam, sizeof(nam), "/pool_%04d.o", i);
+        std::string op = wd + nam;
+        if (!write_macho_file(mo2, (uint32_t)i, op)) { wrote_all = false; break; }
+        objs.push_back(op);
+    }
+    check(wrote_all, "t10: wrote all 525 object files");
+
+    std::string exe = wd + "/pool525";
+    std::string link_cmd = "/usr/bin/clang -arch arm64";
+    for (const auto& o : objs) link_cmd += " " + sh_quote(o);
+    link_cmd += " -o " + sh_quote(exe) + " 2>&1";
+    CmdResult link = run_cmd(link_cmd);
+    check(link.exit_code == 0, "t10: native link ok: " + link.output);
+    if (link.exit_code == 0) {
+        CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+        check(run.exit_code == 0, "t10: native exit 0: " + run.output);
+        check(run.output == "POOL525 ok a=1592 b=314\n",
+              "t10: exact output (got '" + run.output + "')");
+    }
+    if (g_fail == fails_before)
+        printf("  Test 10: PASS (525 TUs, 1051 funcs > 512 workers, workspace reuse, native exec)\n");
+}
+
+// ============================================================
 // Test 5: Full-compiler M4 benchmark (100 TUs / 500 TUs)
 // ============================================================
 static std::string make_bench_tu(int id) {
@@ -899,6 +1087,8 @@ int main(int argc, char** argv) {
     run_test6_interop_abi();
     run_test7_builtin_memcpy();
     run_test8_static_ptr_init();
+    run_test9_binary_archive_cache();
+    run_test10_pool_stress();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
