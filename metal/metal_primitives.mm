@@ -70,6 +70,12 @@ id<MTLLibrary> metal_load_library(id<MTLDevice> dev, const char* shader_file) {
         } else {
             shader_src = common_src + "\n" + shader_src;
         }
+        const std::string ppinc = "#include \"pp_common.metal\"";
+        size_t ppos = shader_src.find(ppinc);
+        if (ppos != std::string::npos) {
+            std::string pp_src = metal_read_text_file((dir + "/pp_common.metal").c_str());
+            shader_src.replace(ppos, ppinc.size(), pp_src);
+        }
         shader_src = "#include <metal_stdlib>\n" + shader_src;
 
         NSString* src = [[NSString alloc] initWithBytes:shader_src.data()

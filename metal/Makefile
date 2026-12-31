@@ -4,16 +4,24 @@ CXXFLAGS := -ObjC++ -std=c++17 -O3 -Wall -Wextra \
             -DGPUCC_REPO_DIR='"$(abspath $(CURDIR)/..)"'
 FRAMEWORKS := -framework Metal -framework Foundation
 
-OBJS := build/metal_primitives.o \
-        build/gpu_lexer_metal.o \
-        build/gpu_struct_index_metal.o \
-        build/test_metal_phase1.o
+P1_OBJS := build/metal_primitives.o \
+           build/gpu_lexer_metal.o \
+           build/gpu_struct_index_metal.o \
+           build/test_metal_phase1.o
+
+P2A_OBJS := build/metal_primitives.o \
+            build/host_vfs_metal.o \
+            build/gpu_pp_pass0_metal.o \
+            build/test_metal_phase2a.o
 
 HEADERS := common_metal.h metal_primitives.h gpu_lexer_metal.h \
-           gpu_struct_index_metal.h cpu_ref_lexer_idx.hpp
-SHADERS := metal_common.metal metal_primitives.metal gpu_lexer.metal gpu_struct_index.metal
+           gpu_struct_index_metal.h cpu_ref_lexer_idx.hpp \
+           vfs_metal.h pp_types_metal.h gpu_pp_pass0_metal.h \
+           cpu_ref_pp_pass0.hpp
+SHADERS := metal_common.metal metal_primitives.metal gpu_lexer.metal \
+           gpu_struct_index.metal pp_common.metal gpu_pp_pass0.metal
 
-all: build/test_metal_phase1
+all: build/test_metal_phase1 build/test_metal_phase2a
 
 build:
 	mkdir -p build
@@ -21,16 +29,26 @@ build:
 build/%.o: %.mm $(HEADERS) $(SHADERS) | build
 	$(CC) $(CXXFLAGS) -c $< -o $@
 
-build/test_metal_phase1: $(OBJS)
-	$(CC) -ObjC++ -std=c++17 -O3 -Wall -Wextra $(OBJS) $(FRAMEWORKS) -o $@
+build/test_metal_phase1: $(P1_OBJS)
+	$(CC) -ObjC++ -std=c++17 -O3 -Wall -Wextra $(P1_OBJS) $(FRAMEWORKS) -o $@
 
-test: build/test_metal_phase1
+build/test_metal_phase2a: $(P2A_OBJS)
+	$(CC) -ObjC++ -std=c++17 -O3 -Wall -Wextra $(P2A_OBJS) $(FRAMEWORKS) -o $@
+
+test: build/test_metal_phase1 build/test_metal_phase2a
 	./build/test_metal_phase1
+	./build/test_metal_phase2a
+
+test-p2a: build/test_metal_phase2a
+	./build/test_metal_phase2a
 
 bench: build/test_metal_phase1
 	./build/test_metal_phase1 --bench
 
+bench-p2a: build/test_metal_phase2a
+	./build/test_metal_phase2a --bench
+
 clean:
 	rm -rf build
 
-.PHONY: all test bench clean
+.PHONY: all test test-p2a bench bench-p2a clean
