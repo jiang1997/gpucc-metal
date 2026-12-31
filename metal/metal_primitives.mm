@@ -82,6 +82,12 @@ id<MTLLibrary> metal_load_library(id<MTLDevice> dev, const char* shader_file) {
             std::string pexec_src = metal_read_text_file((dir + "/pp_exec_common.metal").c_str());
             shader_src.replace(pepos, pexecinc.size(), pexec_src);
         }
+        const std::string a64inc = "#include \"arm64_common.metal\"";
+        size_t a64pos = shader_src.find(a64inc);
+        if (a64pos != std::string::npos) {
+            std::string a64_src = metal_read_text_file((dir + "/arm64_common.metal").c_str());
+            shader_src.replace(a64pos, a64inc.size(), a64_src);
+        }
         shader_src = "#include <metal_stdlib>\n" + shader_src;
 
         NSString* src = [[NSString alloc] initWithBytes:shader_src.data()
