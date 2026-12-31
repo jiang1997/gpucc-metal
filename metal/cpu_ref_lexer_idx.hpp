@@ -222,10 +222,10 @@ inline CpuRefResult cpu_ref_lex_and_index(const char* src, uint32_t n, uint32_t 
             }
             if (c1 == '*') {
                 i += 2u;
-                while (i + 1u < n) {
+                while (i < n) {
                     unsigned char cc = (unsigned char)src[i];
                     if (cc == '\0') break;
-                    if (cc == '*' && src[i + 1u] == '/') { i += 2u; break; }
+                    if (i + 1u < n && cc == '*' && src[i + 1u] == '/') { i += 2u; break; }
                     i++;
                 }
                 continue;
@@ -241,10 +241,19 @@ inline CpuRefResult cpu_ref_lex_and_index(const char* src, uint32_t n, uint32_t 
                     src[j + 3u] == 'g' && src[j + 4u] == 'm' && src[j + 5u] == 'a' &&
                     (j + 6u == n || !cpu_is_id_c((unsigned char)src[j + 6u])));
                 if (!is_pragma) {
-                    while (i < n && src[i] != '\n' && src[i] != '\0') i++;
-                    while (i < n && src[i] == '\n' && i > 0u && src[i - 1u] == '\\') {
+                    bool esc = false;
+                    while (i < n) {
+                        unsigned char cc = (unsigned char)src[i];
+                        if (cc == '\0') break;
+                        if (cc == '\n') {
+                            if (!esc) break;
+                            i++;
+                            esc = false;
+                            continue;
+                        }
+                        if (cc == '\\') esc = true;
+                        else if (cc != '\r') esc = false;
                         i++;
-                        while (i < n && src[i] != '\n' && src[i] != '\0') i++;
                     }
                     continue;
                 }
@@ -273,7 +282,7 @@ inline CpuRefResult cpu_ref_lex_and_index(const char* src, uint32_t n, uint32_t 
                     if (cc == '"') i++;
                     break;
                 }
-                if (cc == '\\' && i + 1u < n) i += 2u;
+                if (cc == '\\' && i + 1u < n && src[i + 1u] != '\0' && src[i + 1u] != '\n') i += 2u;
                 else i++;
             }
         } else if (c == '\'') {
@@ -285,7 +294,7 @@ inline CpuRefResult cpu_ref_lex_and_index(const char* src, uint32_t n, uint32_t 
                     if (cc == '\'') i++;
                     break;
                 }
-                if (cc == '\\' && i + 1u < n) i += 2u;
+                if (cc == '\\' && i + 1u < n && src[i + 1u] != '\0' && src[i + 1u] != '\n') i += 2u;
                 else i++;
             }
         } else if (cpu_is_id_s(c)) {
@@ -483,47 +492,50 @@ inline CpuRefResult cpu_ref_lex_and_index(const char* src, uint32_t n, uint32_t 
 
     std::vector<int32_t> tu_base(num_tus, 0);
     for (uint32_t t = 0; t < num_tus; t++) {
-        uint32_t start = (t == 0u) ? 0u
-            : ((t - 1u < eof_idx.size()) ? (eof_idx[t - 1u] + 1u) : 0u);
-        uint32_t end = (t < eof_idx.size()) ? eof_idx[t] : 0u;
         TuDesc& td = res.tus[t];
         memset(&td, 0, sizeof(TuDesc));
         td.tu_id = t;
         td.vfs_file_id = -1;
+        if (t >= eof_idx.size()) {
+            // No matching EOF: distinct zero-length range at end of stream.
+            td.tok_start = N;
+            td.tok_count = 0u;
+            tu_base[t] = 0;
+            continue;
+        }
+        uint32_t start = (t == 0u) ? 0u : (eof_idx[t - 1u] + 1u);
+        uint32_t end = eof_idx[t];
         td.tok_start = start;
         td.tok_count = (end >= start) ? (end - start + 1u) : 0u;
         tu_base[t] = (start < N) ? brace_prefix[start] : 0;
     }
 
-    std::vector<std::pair<uint32_t, uint32_t>> braces;
+    // Per-token relative depth (raw cumulative depth minus TU base depth).
     uint32_t tu_idx = 0;
     for (uint32_t t = 0; t < N; t++) {
         CpuToken& tok = res.tokens[t];
         int32_t tu_bd = (tu_idx < num_tus) ? tu_base[tu_idx] : 0;
         int32_t raw_d = brace_prefix[t];
-        int32_t norm_d = raw_d - tu_bd;
-        tok.depth = norm_d;
-        if (tok.kind == TK_LBRACE || tok.kind == TK_RBRACE) {
-            int32_t kd = (tok.kind == TK_RBRACE) ? (norm_d - 1) : norm_d;
-            if (kd < 0) kd = 0;
-            uint32_t key = (tu_idx << 16) | ((uint32_t)kd & 0xFFFFu);
-            braces.emplace_back(key, t);
-        }
+        tok.depth = raw_d - tu_bd;
         if (tok.kind == TK_EOF) tu_idx++;
     }
 
-    std::stable_sort(braces.begin(), braces.end(),
-        [](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
-            return a.first < b.first;
-        });
-    for (size_t j = 0; j + 1u < braces.size(); j++) {
-        if (braces[j].first == braces[j + 1u].first) {
-            uint32_t a = braces[j].second;
-            uint32_t b = braces[j + 1u].second;
-            if (res.tokens[a].kind == TK_LBRACE && res.tokens[b].kind == TK_RBRACE) {
-                res.tokens[a].match = b;
-                res.tokens[b].match = a;
+    // Exact stack-based per-TU brace matching (independent oracle).
+    std::vector<uint32_t> stack;
+    stack.reserve(256);
+    for (uint32_t t = 0; t < N; t++) {
+        CpuToken& tok = res.tokens[t];
+        if (tok.kind == TK_LBRACE) {
+            stack.push_back(t);
+        } else if (tok.kind == TK_RBRACE) {
+            if (!stack.empty()) {
+                uint32_t open_t = stack.back();
+                stack.pop_back();
+                tok.match = open_t;
+                res.tokens[open_t].match = t;
             }
+        } else if (tok.kind == TK_EOF) {
+            stack.clear();
         }
     }
 

@@ -6,8 +6,13 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 #ifdef __OBJC__
+#include <mutex>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #endif
@@ -185,7 +190,7 @@ enum TokFlags : uint16_t {
     TF_HEX      = 1 << 6,
 };
 
-// Shared 9-State Lexical DFA Monoid
+// Shared 12-State Lexical DFA Monoid (48 bits packed in uint64_t)
 enum LexDfaState : uint8_t {
     S_CODE  = 0,
     S_LCOM  = 1,
@@ -195,17 +200,20 @@ enum LexDfaState : uint8_t {
     S_CHR   = 5,
     S_CHR_E = 6,
     S_SLASH = 7,
-    S_BSTAR = 8
+    S_BSTAR = 8,
+    S_BOL   = 9,   // start of file/TU or right after '\n' / '\0'
+    S_DIR   = 10,  // inside a '#' directive line
+    S_DIR_E = 11   // saw '\' inside a directive (line continuation)
 };
 
-static constexpr uint64_t DFA_IDENTITY = 0x0876543210ULL;
+static constexpr uint64_t DFA_IDENTITY = 0xBA9876543210ULL;
 
 // Shared kernel geometry constants
-static constexpr uint32_t LEX_CHUNK      = 32;
+static constexpr uint32_t LEX_CHUNK      = 64;
 static constexpr uint32_t LEX_BLOCK      = 128;
-static constexpr uint32_t LEX_SMEM_TOKS  = 1536;
-static constexpr uint32_t LEX_PAD_W      = (LEX_CHUNK / 4) + 1; // 9 words/chunk
-static constexpr uint32_t LEX_PAD_B      = LEX_PAD_W * 4;       // 36 bytes/chunk
+static constexpr uint32_t LEX_SMEM_TOKS  = 2048;
+static constexpr uint32_t LEX_PAD_W      = (LEX_CHUNK / 4) + 1; // 17 words/chunk
+static constexpr uint32_t LEX_PAD_B      = LEX_PAD_W * 4;       // 68 bytes/chunk
 static constexpr uint32_t IDX_THREADS    = 256;
 static constexpr uint32_t IDX_EPT        = 16;
 static constexpr uint32_t IDX_TILE       = IDX_THREADS * IDX_EPT; // 4096 tokens/block
@@ -233,29 +241,54 @@ static_assert(sizeof(TuDesc) == 168, "TuDesc layout must match CUDA");
 
 inline uint64_t host_dfa_pack(
     uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3,
-    uint64_t s4, uint64_t s5, uint64_t s6, uint64_t s7, uint64_t s8)
+    uint64_t s4, uint64_t s5, uint64_t s6, uint64_t s7, uint64_t s8,
+    uint64_t s9, uint64_t s10, uint64_t s11)
 {
     return (s0) | (s1 << 4) | (s2 << 8) | (s3 << 12) | (s4 << 16) |
-           (s5 << 20) | (s6 << 24) | (s7 << 28) | (s8 << 32);
+           (s5 << 20) | (s6 << 24) | (s7 << 28) | (s8 << 32) |
+           (s9 << 36) | (s10 << 40) | (s11 << 44);
 }
 
+// State order: CODE, LCOM, BCOM, STR, STR_E, CHR, CHR_E, SLASH, BSTAR, BOL, DIR, DIR_E
 inline uint64_t host_dfa_char_trans(unsigned char c) {
     switch (c) {
-        case '/':  return host_dfa_pack(S_SLASH, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR, S_LCOM, S_CODE);
-        case '*':  return host_dfa_pack(S_CODE,  S_LCOM, S_BSTAR, S_STR, S_STR, S_CHR, S_CHR, S_BCOM, S_BSTAR);
-        case '"':  return host_dfa_pack(S_STR,   S_LCOM, S_BCOM, S_CODE, S_STR, S_CHR, S_CHR, S_STR,  S_BCOM);
-        case '\'': return host_dfa_pack(S_CHR,   S_LCOM, S_BCOM, S_STR,  S_STR, S_CODE, S_CHR, S_CHR, S_BCOM);
-        case '\\': return host_dfa_pack(S_CODE,  S_LCOM, S_BCOM, S_STR_E, S_STR, S_CHR_E, S_CHR, S_CODE, S_BCOM);
-        case '\n': return host_dfa_pack(S_CODE,  S_CODE, S_BCOM, S_CODE, S_STR, S_CODE, S_CHR, S_CODE, S_BCOM);
-        case '\0': return host_dfa_pack(S_CODE,  S_CODE, S_CODE, S_CODE, S_CODE, S_CODE, S_CODE, S_CODE, S_CODE);
-        default:   return host_dfa_pack(S_CODE,  S_LCOM, S_BCOM, S_STR,  S_STR, S_CHR,  S_CHR, S_CODE, S_BCOM);
+        case '/':
+            return host_dfa_pack(S_SLASH, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR,
+                                 S_LCOM, S_CODE, S_SLASH, S_DIR, S_DIR);
+        case '*':
+            return host_dfa_pack(S_CODE, S_LCOM, S_BSTAR, S_STR, S_STR, S_CHR, S_CHR,
+                                 S_BCOM, S_BSTAR, S_CODE, S_DIR, S_DIR);
+        case '"':
+            return host_dfa_pack(S_STR, S_LCOM, S_BCOM, S_CODE, S_STR, S_CHR, S_CHR,
+                                 S_STR, S_BCOM, S_STR, S_DIR, S_DIR);
+        case '\'':
+            return host_dfa_pack(S_CHR, S_LCOM, S_BCOM, S_STR, S_STR, S_CODE, S_CHR,
+                                 S_CHR, S_BCOM, S_CHR, S_DIR, S_DIR);
+        case '\\':
+            return host_dfa_pack(S_CODE, S_LCOM, S_BCOM, S_STR_E, S_STR, S_CHR_E, S_CHR,
+                                 S_CODE, S_BCOM, S_CODE, S_DIR_E, S_DIR);
+        case '\n':
+            return host_dfa_pack(S_BOL, S_BOL, S_BCOM, S_BOL, S_STR, S_BOL, S_CHR,
+                                 S_BOL, S_BCOM, S_BOL, S_BOL, S_DIR);
+        case '\r':
+            return host_dfa_pack(S_CODE, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR,
+                                 S_CODE, S_BCOM, S_CODE, S_DIR, S_DIR_E);
+        case '\0':
+            return host_dfa_pack(S_BOL, S_BOL, S_BOL, S_BOL, S_BOL, S_BOL, S_BOL,
+                                 S_BOL, S_BOL, S_BOL, S_BOL, S_BOL);
+        case '#':
+            return host_dfa_pack(S_CODE, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR,
+                                 S_CODE, S_BCOM, S_DIR, S_DIR, S_DIR);
+        default:
+            return host_dfa_pack(S_CODE, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR,
+                                 S_CODE, S_BCOM, S_CODE, S_DIR, S_DIR);
     }
 }
 
 // op(f, g): apply f first, then g (non-commutative)
 inline uint64_t host_dfa_compose(uint64_t f, uint64_t g) {
     uint64_t r = 0;
-    for (int s = 0; s < 9; s++) {
+    for (int s = 0; s < 12; s++) {
         uint32_t mid = (uint32_t)((f >> (s * 4)) & 0xFULL);
         uint64_t dst = (g >> (mid * 4)) & 0xFULL;
         r |= (dst << (s * 4));
@@ -313,87 +346,35 @@ inline int host_decode_escape_char(const char* s, uint32_t& i, uint32_t end) {
     }
 }
 
-// Exact double parsing logic from src/gpu_lexer.cuh parse_float_token()
+// Locale-independent, correctly-rounded double parsing (matches C99 strtod
+// for decimal/hex floats, subnormals, overflow to +Inf, etc.). Trailing
+// f/F/l/L length suffixes are stripped and reported via out_flags.
 inline void host_parse_float_token(
     const char* s, uint32_t len, bool is_hex, uint64_t& out_val, uint16_t& out_flags)
 {
+    (void)is_hex;
     uint16_t fl = 0;
     uint32_t end = len;
     if (end > 0 && (s[end - 1] == 'f' || s[end - 1] == 'F')) { fl |= TF_FLOAT32; end--; }
     else if (end > 0 && (s[end - 1] == 'l' || s[end - 1] == 'L')) { fl |= TF_LDOUBLE; end--; }
 
-    double dv = 0.0;
-    if (is_hex) {
-        uint32_t i = 2;
-        double mant = 0.0;
-        while (i < end && host_is_xdigit((unsigned char)s[i])) {
-            char c = s[i++];
-            int d = (c >= '0' && c <= '9') ? (c - '0') :
-                    (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-            mant = mant * 16.0 + d;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            double frac = 1.0 / 16.0;
-            while (i < end && host_is_xdigit((unsigned char)s[i])) {
-                char c = s[i++];
-                int d = (c >= '0' && c <= '9') ? (c - '0') :
-                        (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-                mant += d * frac;
-                frac /= 16.0;
-            }
-        }
-        int exp2 = 0;
-        if (i < end && (s[i] == 'p' || s[i] == 'P')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            while (i < end && host_is_digit((unsigned char)s[i])) exp2 = exp2 * 10 + (s[i++] - '0');
-            exp2 *= sign;
-        }
-        dv = ldexp(mant, exp2);
-    } else {
-        uint32_t i = 0;
-        double mant = 0.0;
-        int exp10 = 0;
-        int sig_digits = 0;
-        while (i < end && host_is_digit((unsigned char)s[i])) {
-            if (sig_digits < 19) {
-                mant = mant * 10.0 + (s[i] - '0');
-                if (mant > 0.0) sig_digits++;
-            } else {
-                exp10++;
-            }
-            i++;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            while (i < end && host_is_digit((unsigned char)s[i])) {
-                if (sig_digits < 19) {
-                    mant = mant * 10.0 + (s[i] - '0');
-                    if (mant > 0.0) sig_digits++;
-                    exp10--;
-                }
-                i++;
-            }
-        }
-        if (i < end && (s[i] == 'e' || s[i] == 'E')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            int e = 0;
-            while (i < end && host_is_digit((unsigned char)s[i])) {
-                if (e < 10000) e = e * 10 + (s[i] - '0');
-                i++;
-            }
-            exp10 += sign * e;
-        }
-        if (exp10 != 0 && mant != 0.0) {
-            dv = mant * pow(10.0, (double)exp10);
-        } else {
-            dv = mant;
+    char stack_buf[256];
+    char* buf = stack_buf;
+    if (end + 1u > sizeof(stack_buf)) {
+        buf = (char*)malloc((size_t)end + 1u);
+        if (!buf) {
+            fprintf(stderr, "[host_parse_float_token] out of memory (%u bytes)\n", end + 1u);
+            exit(1);
         }
     }
+    memcpy(buf, s, end);
+    buf[end] = '\0';
+
+    static locale_t c_locale = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+    char* endptr = nullptr;
+    double dv = strtod_l(buf, &endptr, c_locale);
+    if (buf != stack_buf) free(buf);
+
     uint64_t bits = 0;
     memcpy(&bits, &dv, sizeof(double));
     out_val = bits;
@@ -466,6 +447,8 @@ struct MetalContext {
 };
 
 MetalContext& metal_ctx();
+// Global lock protecting shared Metal scratch caches across full API calls.
+std::mutex& metal_global_mutex();
 
 inline id<MTLDevice> metal_device() { return metal_ctx().dev; }
 inline id<MTLCommandQueue> metal_queue() { return metal_ctx().queue; }
@@ -485,6 +468,10 @@ double metal_commit_wait(id<MTLCommandBuffer> cb, double* out_wall_ms = nullptr)
 struct MetalBuffer {
     id<MTLBuffer> buf = nil;
     size_t cap = 0;
+
+    MetalBuffer() = default;
+    MetalBuffer(const MetalBuffer&) = delete;
+    MetalBuffer& operator=(const MetalBuffer&) = delete;
 
     void ensure(id<MTLDevice> dev, size_t bytes) {
         if (bytes < 16) bytes = 16;
@@ -512,6 +499,10 @@ struct MetalBuffer {
 
 // GPU-resident token stream backed by unified-memory MTLBuffers (zero copy).
 struct MetalTokenStreamSoA {
+    MetalTokenStreamSoA() = default;
+    MetalTokenStreamSoA(const MetalTokenStreamSoA&) = delete;
+    MetalTokenStreamSoA& operator=(const MetalTokenStreamSoA&) = delete;
+
     id<MTLBuffer> src_buf = nil;
     char* d_src = nullptr;
     uint32_t src_size = 0;

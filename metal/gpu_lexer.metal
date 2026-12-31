@@ -2,23 +2,98 @@
 #include "metal_common.metal"
 using namespace metal;
 
-static constant uint LEX_CHUNK_M     = 32u;
+static constant uint LEX_CHUNK_M     = 64u;
 static constant uint LEX_BLOCK_M     = 128u;
-static constant uint LEX_SMEM_TOKS_M = 1536u;
-static constant uint LEX_PAD_W_M     = (LEX_CHUNK_M / 4u) + 1u; // 9 words/chunk
-static constant uint LEX_PAD_B_M     = LEX_PAD_W_M * 4u;        // 36 bytes/chunk
+static constant uint LEX_SMEM_TOKS_M = 2048u;
+static constant uint LEX_PAD_W_M     = (LEX_CHUNK_M / 4u) + 1u; // 17 words/chunk
+static constant uint LEX_PAD_B_M     = LEX_PAD_W_M * 4u;        // 68 bytes/chunk
+
+// Precomputed 12-state char transition functions (indexed by byte).
+static constant ulong LEX_DFA_CHAR_TBL[256] = {
+    0x999999999999UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xA99295939299UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xBA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA3236530213UL, 0xAAA206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA5255033215UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0826533810UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA7016533217UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAB0205634210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+    0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL, 0xAA0206533210UL,
+};
 
 // ============================================================
-// Pass 0: Bank-conflict-free 32B/chunk DFA reduction
+// Pass 0: Bank-conflict-free 64B/chunk DFA reduction
 // ============================================================
 kernel void k_dfa_chunk_reduce(device const uchar* src [[buffer(0)]],
                                constant uint& n [[buffer(1)]],
                                device ulong* chunk_trans [[buffer(2)]],
                                constant uint& num_chunks [[buffer(3)]],
+                               device const ulong* pair_trans [[buffer(4)]],
                                uint tid [[thread_position_in_threadgroup]],
                                uint bid [[threadgroup_position_in_grid]])
 {
     threadgroup uint s_src4[LEX_BLOCK_M * LEX_PAD_W_M];
+    threadgroup ulong s_ctbl[256];
+
+    for (uint k = tid; k < 256u; k += LEX_BLOCK_M) {
+        s_ctbl[k] = LEX_DFA_CHAR_TBL[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint block_base = bid * (LEX_CHUNK_M * LEX_BLOCK_M);
     uint block_end  = block_base + (LEX_CHUNK_M * LEX_BLOCK_M);
@@ -28,13 +103,13 @@ kernel void k_dfa_chunk_reduce(device const uchar* src [[buffer(0)]],
     uint n4 = block_len >> 2u;
     device const uint* g4 = reinterpret_cast<device const uint*>(src + block_base);
     for (uint k = tid; k < n4; k += LEX_BLOCK_M) {
-        s_src4[(k >> 3) * LEX_PAD_W_M + (k & 7u)] = g4[k];
+        s_src4[(k >> 4) * LEX_PAD_W_M + (k & 15u)] = g4[k];
     }
     uint tail_s = n4 << 2u;
     if (tail_s < block_len) {
         threadgroup uchar* s_src = reinterpret_cast<threadgroup uchar*>(s_src4);
         for (uint k = tail_s + tid; k < block_len; k += LEX_BLOCK_M) {
-            s_src[(k >> 5) * LEX_PAD_B_M + (k & 31u)] = src[block_base + k];
+            s_src[(k >> 6) * LEX_PAD_B_M + (k & 63u)] = src[block_base + k];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -51,16 +126,14 @@ kernel void k_dfa_chunk_reduce(device const uchar* src [[buffer(0)]],
     uint full_w = clen >> 2u;
     for (uint w = 0u; w < full_w; w++) {
         uint v = s_src4[wbase + w];
-        acc = dfa_compose(acc, dfa_char_trans((uchar)(v & 0xFFu)));
-        acc = dfa_compose(acc, dfa_char_trans((uchar)((v >> 8) & 0xFFu)));
-        acc = dfa_compose(acc, dfa_char_trans((uchar)((v >> 16) & 0xFFu)));
-        acc = dfa_compose(acc, dfa_char_trans((uchar)(v >> 24)));
+        acc = dfa_compose(acc, pair_trans[v & 0xFFFFu]);
+        acc = dfa_compose(acc, pair_trans[(v >> 16) & 0xFFFFu]);
     }
     if (clen & 3u) {
         threadgroup const uchar* s_src = reinterpret_cast<threadgroup const uchar*>(s_src4);
         uint bbase = tid * LEX_PAD_B_M;
         for (uint i = full_w << 2u; i < clen; i++) {
-            acc = dfa_compose(acc, dfa_char_trans(s_src[bbase + i]));
+            acc = dfa_compose(acc, s_ctbl[s_src[bbase + i]]);
         }
     }
     chunk_trans[cid] = acc;
@@ -77,11 +150,19 @@ kernel void k_dfa_chunk_reduce(device const uchar* src [[buffer(0)]],
 inline uint find_chunk_safe_start(device const uchar* src, uint n, uint pos, uchar st) {
     if (pos == 0u) return 0u;
     while (pos < n) {
-        uchar prev = src[pos - 1u];
-        bool prev_line_continued = (prev == '\n' && pos >= 2u && src[pos - 2u] == '\\');
-        if ((prev == '\n' || prev == 0u) && !prev_line_continued && st == S_CODE) return pos;
         uchar c = src[pos];
-        st = dfa_apply(dfa_char_trans(c), st);
+        // TU separator is always a safe start, in any DFA state.
+        if (c == 0u) return pos;
+        // Whitespace-level snapping in code state.
+        if ((st == S_CODE || st == S_SLASH || st == S_BOL) && lex_is_space(c)) return pos;
+        // Safe start of a directive line.
+        if (st == S_BOL && c == '#') return pos;
+        // End of a line comment / directive line.
+        if (st == S_LCOM && c == '\n') return pos;
+        if (st == S_DIR && c == '\n') return pos;
+        // Right after a block comment close "*/".
+        if (st == S_BSTAR && c == '/') return pos + 1u;
+        st = lex_step(st, c);
         pos++;
     }
     return n;
@@ -99,8 +180,30 @@ kernel void k_lex_find_starts(device const uchar* src [[buffer(0)]],
         chunk_starts[0] = 0u;
         return;
     }
-    uchar entry_st = dfa_apply(chunk_prefix[gid], (uchar)S_CODE);
+    uchar entry_st = dfa_apply(chunk_prefix[gid], (uchar)S_BOL);
     chunk_starts[gid] = find_chunk_safe_start(src, n, gid * LEX_CHUNK_M, entry_st);
+}
+
+// Skips a non-pragma '#' directive line starting at src[i]=='#'. Mirrors the
+// S_DIR / S_DIR_E DFA states: backslash line continuations work for both
+// LF ("\\\n") and CRLF ("\\\r\n"). Leaves the terminating newline
+// (or a NUL) for the normal lexer.
+inline uint lex_skip_directive(device const uchar* src, uint n, uint i) {
+    bool esc = false;
+    while (i < n) {
+        uchar cc = src[i];
+        if (cc == 0u) break;
+        if (cc == '\n') {
+            if (!esc) break;
+            i++;
+            esc = false;
+            continue;
+        }
+        if (cc == '\\') esc = true;
+        else if (cc != '\r') esc = false;
+        i++;
+    }
+    return i;
 }
 
 // ============================================================
@@ -122,27 +225,28 @@ kernel void k_lex_count_chunks(device const uchar* src [[buffer(0)]],
     uint i = s;
     while (i < e) {
         uchar c = src[i];
-        if (lex_is_space(c)) { i++; continue; }
+        if (lex_is_space(c)) { i++; while (i < e && lex_is_space(src[i])) i++; continue; }
 
         if (lex_is_id_s(c)) {
-            if (c == 'L' && i + 1u < n) {
+            if (c == 'L' && i + 1u < e) {
                 uchar c1 = src[i + 1u];
                 if (c1 == '"' || c1 == '\'') {
                     i += 2u;
-                    while (i < n) {
+                    while (i < e) {
                         uchar cc = src[i];
                         if (cc == c1 || cc == '\n' || cc == 0u) {
                             if (cc == c1) i++;
                             break;
                         }
-                        i += (cc == '\\' && i + 1u < n) ? 2u : 1u;
+                        if (cc == '\\' && i + 1u < e && src[i + 1u] != 0u && src[i + 1u] != '\n') i += 2u;
+                        else i++;
                     }
                     count++;
                     continue;
                 }
             }
             i++;
-            while (i < n && lex_is_id_c(src[i])) i++;
+            while (i < e && lex_is_id_c(src[i])) i++;
             count++;
             continue;
         }
@@ -154,17 +258,17 @@ kernel void k_lex_count_chunks(device const uchar* src [[buffer(0)]],
             continue;
         }
 
-        if (lex_is_digit(c) || (c == '.' && i + 1u < n && lex_is_digit(src[i + 1u]))) {
-            uchar c1 = (i + 1u < n) ? src[i + 1u] : 0u;
+        if (lex_is_digit(c) || (c == '.' && i + 1u < e && lex_is_digit(src[i + 1u]))) {
+            uchar c1 = (i + 1u < e) ? src[i + 1u] : 0u;
             bool hex = (c == '0' && (c1 == 'x' || c1 == 'X'));
             i++;
-            while (i < n) {
+            while (i < e) {
                 uchar nc = src[i];
                 if (lex_is_id_c(nc) || nc == '.') {
                     if ((!hex && (nc == 'e' || nc == 'E')) ||
                         (hex && (nc == 'p' || nc == 'P'))) {
                         i++;
-                        if (i < n) {
+                        if (i < e) {
                             uchar sc = src[i];
                             if (sc == '+' || sc == '-') i++;
                         }
@@ -181,23 +285,24 @@ kernel void k_lex_count_chunks(device const uchar* src [[buffer(0)]],
 
         if (c == '"' || c == '\'') {
             i++;
-            while (i < n) {
+            while (i < e) {
                 uchar cc = src[i];
                 if (cc == c || cc == '\n' || cc == 0u) {
                     if (cc == c) i++;
                     break;
                 }
-                i += (cc == '\\' && i + 1u < n) ? 2u : 1u;
+                if (cc == '\\' && i + 1u < e && src[i + 1u] != 0u && src[i + 1u] != '\n') i += 2u;
+                else i++;
             }
             count++;
             continue;
         }
 
-        if (c == '/' && i + 1u < n) {
+        if (c == '/' && i + 1u < e) {
             uchar c1 = src[i + 1u];
             if (c1 == '/') {
                 i += 2u;
-                while (i < n) {
+                while (i < e) {
                     uchar cc = src[i];
                     if (cc == '\n' || cc == 0u) break;
                     i++;
@@ -206,10 +311,10 @@ kernel void k_lex_count_chunks(device const uchar* src [[buffer(0)]],
             }
             if (c1 == '*') {
                 i += 2u;
-                while (i + 1u < n) {
+                while (i < e) {
                     uchar cc = src[i];
                     if (cc == 0u) break;
-                    if (cc == '*' && src[i + 1u] == '/') { i += 2u; break; }
+                    if (i + 1u < e && cc == '*' && src[i + 1u] == '/') { i += 2u; break; }
                     i++;
                 }
                 continue;
@@ -221,16 +326,12 @@ kernel void k_lex_count_chunks(device const uchar* src [[buffer(0)]],
             if (prev == '\n' || prev == 0u) {
                 uint j = i + 1u;
                 while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
-                bool is_pragma = (j + 6u <= n &&
+                bool is_pragma = (j + 6u <= e &&
                     src[j] == 'p' && src[j + 1u] == 'r' && src[j + 2u] == 'a' &&
                     src[j + 3u] == 'g' && src[j + 4u] == 'm' && src[j + 5u] == 'a' &&
-                    (j + 6u == n || !lex_is_id_c(src[j + 6u])));
+                    (j + 6u == e || !lex_is_id_c(src[j + 6u])));
                 if (!is_pragma) {
-                    while (i < n && src[i] != '\n' && src[i] != 0u) i++;
-                    while (i < n && src[i] == '\n' && i > 0u && src[i - 1u] == '\\') {
-                        i++;
-                        while (i < n && src[i] != '\n' && src[i] != 0u) i++;
-                    }
+                    i = lex_skip_directive(src, e, i);
                     continue;
                 }
             }
@@ -238,9 +339,9 @@ kernel void k_lex_count_chunks(device const uchar* src [[buffer(0)]],
 
         // Remaining multi-char operators
         i++;
-        uchar c2 = (i < n) ? src[i] : 0u;
+        uchar c2 = (i < e) ? src[i] : 0u;
         if (c == '.') {
-            if (c2 == '.' && i + 1u < n && src[i + 1u] == '.') i += 2u;
+            if (c2 == '.' && i + 1u < e && src[i + 1u] == '.') i += 2u;
             count++;
         } else if (c == '-') {
             if (c2 == '>' || c2 == '-' || c2 == '=') i++;
@@ -256,7 +357,7 @@ kernel void k_lex_count_chunks(device const uchar* src [[buffer(0)]],
             count++;
         } else if (c == '<' || c == '>') {
             if (c2 == c) {
-                i += (i + 1u < n && src[i + 1u] == '=') ? 2u : 1u;
+                i += (i + 1u < e && src[i + 1u] == '=') ? 2u : 1u;
             } else if (c2 == '=') {
                 i++;
             }
@@ -284,7 +385,7 @@ inline void tokenize_range_emit(
     uint i = p_start;
     while (i < p_end) {
         uchar c = src[i];
-        if (lex_is_space(c)) { i++; continue; }
+        if (lex_is_space(c)) { i++; while (i < p_end && lex_is_space(src[i])) i++; continue; }
         if (c == 0u) {
             uint idx = out_base + count;
             if (use_smem) {
@@ -300,11 +401,11 @@ inline void tokenize_range_emit(
             i++;
             continue;
         }
-        if (c == '/' && i + 1u < n) {
+        if (c == '/' && i + 1u < p_end) {
             uchar c1 = src[i + 1u];
             if (c1 == '/') {
                 i += 2u;
-                while (i < n) {
+                while (i < p_end) {
                     uchar cc = src[i];
                     if (cc == '\n' || cc == 0u) break;
                     i++;
@@ -313,10 +414,10 @@ inline void tokenize_range_emit(
             }
             if (c1 == '*') {
                 i += 2u;
-                while (i + 1u < n) {
+                while (i < p_end) {
                     uchar cc = src[i];
                     if (cc == 0u) break;
-                    if (cc == '*' && src[i + 1u] == '/') { i += 2u; break; }
+                    if (i + 1u < p_end && cc == '*' && src[i + 1u] == '/') { i += 2u; break; }
                     i++;
                 }
                 continue;
@@ -327,16 +428,12 @@ inline void tokenize_range_emit(
             if (prev == '\n' || prev == 0u) {
                 uint j = i + 1u;
                 while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
-                bool is_pragma = (j + 6u <= n &&
+                bool is_pragma = (j + 6u <= p_end &&
                     src[j] == 'p' && src[j + 1u] == 'r' && src[j + 2u] == 'a' &&
                     src[j + 3u] == 'g' && src[j + 4u] == 'm' && src[j + 5u] == 'a' &&
-                    (j + 6u == n || !lex_is_id_c(src[j + 6u])));
+                    (j + 6u == p_end || !lex_is_id_c(src[j + 6u])));
                 if (!is_pragma) {
-                    while (i < n && src[i] != '\n' && src[i] != 0u) i++;
-                    while (i < n && src[i] == '\n' && i > 0u && src[i - 1u] == '\\') {
-                        i++;
-                        while (i < n && src[i] != '\n' && src[i] != 0u) i++;
-                    }
+                    i = lex_skip_directive(src, p_end, i);
                     continue;
                 }
             }
@@ -346,7 +443,7 @@ inline void tokenize_range_emit(
         uint kind = TK_EOF;
         uint flags = 0u;
 
-        if (c == 'L' && i + 1u < n) {
+        if (c == 'L' && i + 1u < p_end) {
             uchar c1 = src[i + 1u];
             if (c1 == '"' || c1 == '\'') {
                 flags = TF_WIDE;
@@ -358,43 +455,43 @@ inline void tokenize_range_emit(
         if (c == '"') {
             kind = TK_STR;
             i++;
-            while (i < n) {
+            while (i < p_end) {
                 uchar cc = src[i];
                 if (cc == '"' || cc == '\n' || cc == 0u) {
                     if (cc == '"') i++;
                     break;
                 }
-                if (cc == '\\' && i + 1u < n) i += 2u;
+                if (cc == '\\' && i + 1u < p_end && src[i + 1u] != 0u && src[i + 1u] != '\n') i += 2u;
                 else i++;
             }
         } else if (c == '\'') {
             kind = TK_CHAR;
             i++;
-            while (i < n) {
+            while (i < p_end) {
                 uchar cc = src[i];
                 if (cc == '\'' || cc == '\n' || cc == 0u) {
                     if (cc == '\'') i++;
                     break;
                 }
-                if (cc == '\\' && i + 1u < n) i += 2u;
+                if (cc == '\\' && i + 1u < p_end && src[i + 1u] != 0u && src[i + 1u] != '\n') i += 2u;
                 else i++;
             }
         } else if (lex_is_id_s(c)) {
             kind = TK_IDENT;
             i++;
-            while (i < n && lex_is_id_c(src[i])) i++;
-        } else if (lex_is_digit(c) || (c == '.' && i + 1u < n && lex_is_digit(src[i + 1u]))) {
+            while (i < p_end && lex_is_id_c(src[i])) i++;
+        } else if (lex_is_digit(c) || (c == '.' && i + 1u < p_end && lex_is_digit(src[i + 1u]))) {
             kind = TK_INT;
-            uchar c1 = (i + 1u < n) ? src[i + 1u] : 0u;
+            uchar c1 = (i + 1u < p_end) ? src[i + 1u] : 0u;
             bool hex = (c == '0' && (c1 == 'x' || c1 == 'X'));
             i++;
-            while (i < n) {
+            while (i < p_end) {
                 uchar nc = src[i];
                 if (lex_is_id_c(nc) || nc == '.') {
                     if ((!hex && (nc == 'e' || nc == 'E')) ||
                         (hex && (nc == 'p' || nc == 'P'))) {
                         i++;
-                        if (i < n) {
+                        if (i < p_end) {
                             uchar sc = src[i];
                             if (sc == '+' || sc == '-') i++;
                         }
@@ -420,10 +517,10 @@ inline void tokenize_range_emit(
                 case ':': kind = TK_COLON; break;
                 case '~': kind = TK_TILDE; break;
                 default: {
-                    uchar c2 = (i < n) ? src[i] : 0u;
+                    uchar c2 = (i < p_end) ? src[i] : 0u;
                     switch ((int)c) {
                         case '.':
-                            if (c2 == '.' && i + 1u < n && src[i + 1u] == '.') { kind = TK_ELLIPSIS; i += 2u; }
+                            if (c2 == '.' && i + 1u < p_end && src[i + 1u] == '.') { kind = TK_ELLIPSIS; i += 2u; }
                             else kind = TK_DOT;
                             break;
                         case '-':
@@ -473,14 +570,14 @@ inline void tokenize_range_emit(
                             break;
                         case '<':
                             if (c2 == '<') {
-                                if (i + 1u < n && src[i + 1u] == '=') { kind = TK_SHL_ASSIGN; i += 2u; }
+                                if (i + 1u < p_end && src[i + 1u] == '=') { kind = TK_SHL_ASSIGN; i += 2u; }
                                 else { kind = TK_SHL; i++; }
                             } else if (c2 == '=') { kind = TK_LE; i++; }
                             else kind = TK_LT;
                             break;
                         case '>':
                             if (c2 == '>') {
-                                if (i + 1u < n && src[i + 1u] == '=') { kind = TK_SHR_ASSIGN; i += 2u; }
+                                if (i + 1u < p_end && src[i + 1u] == '=') { kind = TK_SHR_ASSIGN; i += 2u; }
                                 else { kind = TK_SHR; i++; }
                             } else if (c2 == '=') { kind = TK_GE; i++; }
                             else kind = TK_GT;
@@ -827,13 +924,13 @@ kernel void k_lex_classify_tokens(device const uchar* src [[buffer(0)]],
                                   constant uint& total_tokens [[buffer(6)]],
                                   device uint* d_float_tok_ids [[buffer(7)]],
                                   device atomic_uint* d_float_count [[buffer(8)]],
+                                  constant uint& float_cap [[buffer(9)]],
                                   uint gid [[thread_position_in_grid]])
 {
     if (gid >= total_tokens) return;
 
     uchar k = d_kind[gid];
     if (k != TK_IDENT && k != TK_INT && k != TK_CHAR) {
-        d_val[gid] = 0UL;
         return;
     }
 
@@ -854,7 +951,6 @@ kernel void k_lex_classify_tokens(device const uchar* src [[buffer(0)]],
         int kw = classify_keyword_hash_fast(c0, h, len);
         if (kw != TK_IDENT) {
             d_kind[gid] = (uchar)kw;
-            d_val[gid] = 0UL;
         } else {
             d_val[gid] = h;
         }
@@ -880,7 +976,7 @@ kernel void k_lex_classify_tokens(device const uchar* src [[buffer(0)]],
             d_flags[gid] = fl;
             d_val[gid] = 0UL;
             uint pos = atomic_fetch_add_explicit(d_float_count, 1u, memory_order_relaxed);
-            d_float_tok_ids[pos] = gid;
+            if (pos < float_cap) d_float_tok_ids[pos] = gid;
         } else {
             IntParseResult ip = parse_int_token(s, len, is_hex);
             d_val[gid] = ip.val;

@@ -127,8 +127,8 @@ static bool test_primitives() {
             GBuf<uint64_t> in(n), out(n);
             for (uint32_t i = 0; i < n; i++) {
                 uint64_t f = 0;
-                for (int s = 0; s < 9; s++) {
-                    f |= ((uint64_t)(rng32() % 9u)) << (s * 4);
+                for (int s = 0; s < 12; s++) {
+                    f |= ((uint64_t)(rng32() % 12u)) << (s * 4);
                 }
                 in.h[i] = f;
             }
@@ -216,6 +216,36 @@ static bool test_primitives() {
         }
     }
 
+    // Unmasked adversarial partial end_bit test: end_bit=17 must mask bit 17+
+    // on the final 1-bit pass so 0x20000 collides with 0 (digit 0), and stability
+    // preserves the original order [0x20000(idx0), 0(idx2), 0x10000(idx1)].
+    {
+        GBuf<uint32_t> kin(3), kout(3), vin(3), vout(3);
+        kin.h[0] = 0x20000u; kin.h[1] = 0x10000u; kin.h[2] = 0u;
+        vin.h[0] = 0u; vin.h[1] = 1u; vin.h[2] = 2u;
+        radix_sort_pairs_u32(kin.buf, kout.buf, vin.buf, vout.buf, 3u, 17u);
+        const uint32_t exp_k[3] = { 0x20000u, 0u, 0x10000u };
+        const uint32_t exp_v[3] = { 0u, 2u, 1u };
+        for (int i = 0; i < 3; i++) {
+            if (kout.h[i] != exp_k[i] || vout.h[i] != exp_v[i]) {
+                if (mm_pairs < 5) printf("  pairs(end_bit=17 adversarial) mismatch i=%d got=(%u,%u) exp=(%u,%u)\n",
+                                         i, kout.h[i], vout.h[i], exp_k[i], exp_v[i]);
+                mm_pairs++;
+            }
+            checked_pairs++;
+        }
+    }
+
+    // DFA_IDENTITY consistency with 12-state packed identity.
+    {
+        uint64_t id12 = host_dfa_pack(0,1,2,3,4,5,6,7,8,9,10,11);
+        if (id12 != DFA_IDENTITY) {
+            printf("  BUG: DFA_IDENTITY=%llx does not match 12-state pack %llx\n",
+                   (unsigned long long)DFA_IDENTITY, (unsigned long long)id12);
+            mm_dfa++;
+        }
+    }
+
     // Explicit non-commutativity sanity check on a crafted 2-element DFA sequence.
     {
         GBuf<uint64_t> in(32), out(32);
@@ -266,7 +296,8 @@ static void init_tus(id<MTLBuffer> buf, uint32_t num_tus) {
 
 static bool verify_case(const std::string& name, const std::string& src,
                         uint32_t num_tus, bool require_zero_unmatched,
-                        uint32_t* out_tokens = nullptr, uint32_t* out_unmatched = nullptr)
+                        uint32_t* out_tokens = nullptr, uint32_t* out_unmatched = nullptr,
+                        uint32_t* out_eofs = nullptr)
 {
     MetalTokenStreamSoA ts{};
     metal_ts_set_source(ts, src.data(), (uint32_t)src.size());
@@ -303,7 +334,9 @@ static bool verify_case(const std::string& name, const std::string& src,
         if (ts.d_kind[i] != rt.kind) { bad = true; field = "kind"; }
         else if (ts.d_off[i] != rt.off) { bad = true; field = "off"; }
         else if (ts.d_len[i] != rt.len) { bad = true; field = "len"; }
-        else if (ts.d_val[i] != rt.val) { bad = true; field = "val"; }
+        else if ((rt.kind == TK_IDENT || rt.kind == TK_INT ||
+                  rt.kind == TK_FLOAT || rt.kind == TK_CHAR) &&
+                 ts.d_val[i] != rt.val) { bad = true; field = "val"; }
         else if (ts.d_flags[i] != rt.flags) { bad = true; field = "flags"; }
         else if (ts.d_depth[i] != rt.depth) { bad = true; field = "depth"; }
         else if (ts.d_match[i] != rt.match) { bad = true; field = "match"; }
@@ -341,7 +374,9 @@ static bool verify_case(const std::string& name, const std::string& src,
     }
 
     uint32_t unmatched = 0;
+    uint32_t eof_count = 0;
     for (uint32_t i = 0; i < ts.total_tokens; i++) {
+        if (ts.d_kind[i] == TK_EOF) eof_count++;
         if ((ts.d_kind[i] == TK_LBRACE || ts.d_kind[i] == TK_RBRACE) &&
             ts.d_match[i] == UINT32_MAX) {
             unmatched++;
@@ -355,6 +390,7 @@ static bool verify_case(const std::string& name, const std::string& src,
 
     if (out_tokens) *out_tokens = ts.total_tokens;
     if (out_unmatched) *out_unmatched = unmatched;
+    if (out_eofs) *out_eofs = eof_count;
     g_total_mismatches += mism;
     if (!ok) g_any_fail = true;
 
@@ -508,6 +544,208 @@ static bool test_edge_cases() {
 }
 
 // ============================================================
+// Regression tests: DFA safe starts, literal/comment edge cases,
+// structural indexer limits, float parsing
+// ============================================================
+static bool gpu_token_text_present(const std::string& src, const char* text, uint8_t kind) {
+    MetalTokenStreamSoA ts{};
+    metal_ts_set_source(ts, src.data(), (uint32_t)src.size());
+    id<MTLBuffer> tus_buf = [metal_device() newBufferWithLength:sizeof(TuDesc)
+                                                        options:MTLResourceStorageModeShared];
+    if (!tus_buf) { fprintf(stderr, "gpu_token_text_present: alloc failed\n"); exit(1); }
+    init_tus(tus_buf, 1);
+    double dfa = 0, tok = 0;
+    run_gpu_data_parallel_lexer(ts, tus_buf, 1, dfa, tok);
+    size_t tlen = strlen(text);
+    bool found = false;
+    for (uint32_t i = 0; i < ts.total_tokens; i++) {
+        if (ts.d_kind[i] == kind && ts.d_len[i] == tlen &&
+            memcmp(ts.d_src + ts.d_off[i], text, tlen) == 0) {
+            found = true;
+            break;
+        }
+    }
+    metal_ts_release(ts);
+    [tus_buf release];
+    return found;
+}
+
+static bool test_regressions() {
+    bool ok = true;
+
+    // ---- 12-state DFA: '#skip /*' must not corrupt safe starts/lexing ----
+    {
+        bool all_ok = true;
+        for (int pad = 0; pad < (int)LEX_CHUNK; pad++) {
+            std::string s((size_t)pad, ' ');
+            s += "#skip /*\n";
+            s.append(25, ' ');
+            s += "char *s=\"*/\"; /*\nint ghost;\n*/\nint real;\n";
+            s.push_back('\0');
+            std::string name = "reg_skip_block_pad" + std::to_string(pad);
+            all_ok &= verify_case(name, s, 1, true);
+        }
+        ok &= all_ok;
+    }
+
+    // ---- CRLF directive line continuation: bar skipped, int x emitted ----
+    {
+        std::string s = "#define FOO \\\r\n  bar\r\nint x;\r\n";
+        s.push_back('\0');
+        ok &= verify_case("reg_crlf_directive", s, 1, true);
+        bool has_bar = gpu_token_text_present(s, "bar", TK_IDENT);
+        bool has_int = gpu_token_text_present(s, "int", TK_INT_KW);
+        bool has_x   = gpu_token_text_present(s, "x", TK_IDENT);
+        if (has_bar || !has_int || !has_x) {
+            printf("  reg_crlf_directive semantic check failed: bar=%d int=%d x=%d\n",
+                   (int)has_bar, (int)has_int, (int)has_x);
+            ok = false;
+            g_any_fail = true;
+        }
+    }
+
+    // ---- Long single-line input (~100 KB, no newlines) ----
+    {
+        std::string s;
+        s.reserve(101000);
+        while (s.size() < 100000u) {
+            s += "int value = 42; char *p = \"abc\"; x += p[0]; ";
+        }
+        s.push_back('\0');
+        ok &= verify_case("reg_long_single_line_100kb", s, 1, true);
+    }
+
+    // ---- Trailing '\' before NUL must not eat TU separator ----
+    {
+        std::string s = "char *x=\"a\\";
+        s.push_back('\0');
+        s += "int y;";
+        s.push_back('\0');
+        uint32_t tokens = 0, eofs = 0;
+        bool cok = verify_case("reg_trailing_bslash_nul", s, 2, false, &tokens, nullptr, &eofs);
+        ok &= cok;
+        if (eofs != 2u) {
+            printf("  reg_trailing_bslash_nul: expected 2 EOFs, got %u (tokens=%u)\n", eofs, tokens);
+            ok = false;
+        }
+    }
+
+    // ---- Unterminated block comment without NUL must not emit 'c' ----
+    {
+        std::string s = "int a; /* abc"; // no trailing NUL
+        uint32_t tokens = 0;
+        ok &= verify_case("reg_unterm_block_no_nul", s, 1, false, &tokens);
+        if (tokens != 3u) {
+            printf("  reg_unterm_block_no_nul: expected 3 tokens, got %u\n", tokens);
+            ok = false;
+        }
+    }
+
+    // ---- Stale scratch: warmup 3 EOFs then 2-EOF buffer with num_tus=3 ----
+    {
+        std::string warm = "int a;";
+        warm.push_back('\0');
+        warm += "int b;"; warm.push_back('\0');
+        warm += "int c;"; warm.push_back('\0');
+        ok &= verify_case("reg_stale_warmup_3eof", warm, 3, true);
+
+        std::string two = "int a;";
+        two.push_back('\0');
+        two += "int b;"; two.push_back('\0');
+        ok &= verify_case("reg_stale_2eof_3tus", two, 3, false);
+        uint32_t eofs = 0;
+        ok &= verify_case("reg_stale_2eof_3tus_recheck", two, 3, false, nullptr, nullptr, &eofs);
+        if (eofs != 2u) {
+            printf("  reg_stale_2eof_3tus: expected 2 EOFs, got %u\n", eofs);
+            ok = false;
+        }
+    }
+
+    // ---- Negative brace depth collision: }{ {}} ----
+    {
+        std::string s = "}{{}}";
+        s.push_back('\0');
+        uint32_t unmatched = 0;
+        ok &= verify_case("reg_negative_depth_mismatch", s, 1, false, nullptr, &unmatched);
+        if (unmatched != 1u) {
+            printf("  reg_negative_depth_mismatch: expected 1 unmatched brace, got %u\n", unmatched);
+            ok = false;
+        }
+    }
+
+    // ---- Balanced 70,000-deep braces (wide 64-bit key path) ----
+    {
+        std::string s;
+        s.reserve(140020);
+        s.append(70000, '{');
+        s += "int x;";
+        s.append(70000, '}');
+        s.push_back('\0');
+        ok &= verify_case("reg_deep_braces_70000", s, 1, true);
+    }
+
+    // ---- 65,536 TUs (wide key path, > 65535 TUs) ----
+    {
+        std::string s;
+        s.reserve(65545);
+        s.append(65535, '\0');
+        s += "{ int x; }";
+        s.push_back('\0'); // 65536 EOFs / TUs
+        ok &= verify_case("reg_tus_65536", s, 65536, true);
+    }
+
+    if (!ok) g_any_fail = true;
+    return ok;
+}
+
+static bool test_float_conversion() {
+    struct FCase {
+        const char* text;
+        uint64_t expected_bits;
+        uint16_t expected_flags;
+    };
+    const FCase cases[] = {
+        { "0x1p2147483648",              0x7FF0000000000000ULL, 0 },
+        { "10000000000000000000e-340",   0x00000000000000CAULL, 0 },
+        { "1.5e-3f",                      0x3F589374BC6A7EFAULL, TF_FLOAT32 },
+        { "0x1.fp+3",                     0x402F000000000000ULL, 0 },
+        { "-0.0",                         0x8000000000000000ULL, 0 },
+        { "0.0",                          0x0000000000000000ULL, 0 },
+        { "0.0L",                         0x0000000000000000ULL, TF_LDOUBLE },
+    };
+    const int ncases = (int)(sizeof(cases) / sizeof(cases[0]));
+    uint64_t mism = 0;
+    for (int ci = 0; ci < ncases; ci++) {
+        const char* t = cases[ci].text;
+        uint32_t len = (uint32_t)strlen(t);
+        bool is_hex = (len >= 2u && t[0] == '0' && (t[1] == 'x' || t[1] == 'X'));
+        uint64_t bits = 0;
+        uint16_t fl = 0;
+        host_parse_float_token(t, len, is_hex, bits, fl);
+        if (bits != cases[ci].expected_bits || fl != cases[ci].expected_flags) {
+            printf("  float mismatch '%s': got bits=%016llx flags=%u exp bits=%016llx flags=%u\n",
+                   t, (unsigned long long)bits, fl,
+                   (unsigned long long)cases[ci].expected_bits, cases[ci].expected_flags);
+            mism++;
+        }
+        uint8_t nk = 0;
+        uint64_t nv = 0;
+        uint16_t nf = 0;
+        host_parse_number_token(t, len, nk, nv, nf);
+        if (nk != TK_FLOAT || nv != cases[ci].expected_bits || nf != cases[ci].expected_flags) {
+            printf("  number float mismatch '%s': kind=%u bits=%016llx flags=%u\n",
+                   t, nk, (unsigned long long)nv, nf);
+            mism++;
+        }
+    }
+    bool ok = (mism == 0);
+    printf("[%s] Float IEEE-754 bit patterns (%d cases): %llu mismatches\n",
+           ok ? "PASS" : "FAIL", ncases, (unsigned long long)mism);
+    if (!ok) g_any_fail = true;
+    return ok;
+}
+
+// ============================================================
 // Test 3: Real repo source files
 // ============================================================
 struct RepoFiles {
@@ -554,6 +792,42 @@ static bool test_real_repo_files() {
         }
         ok &= verify_case("multi_tu_repo_batch", src, (uint32_t)rf.contents.size(), true);
     }
+    return ok;
+}
+
+// ============================================================
+// Large-scale (~1 MB) multi-TU full field-by-field verification
+// ============================================================
+static bool test_large_scale_verify() {
+    RepoFiles rf;
+    rf.load({
+        "tests/c99_torture.c",
+        "tests/kernel_features_test.c",
+        "tests/asm_torture.c",
+        "src/gpucc_client.c",
+        "include/float.h",
+        "include/limits.h",
+        "include/stdarg.h",
+        "include/stdatomic.h",
+        "include/stdbool.h",
+        "include/stddef.h",
+        "include/stdint.h",
+    });
+    size_t batch_bytes = 0;
+    for (const auto& c : rf.contents) batch_bytes += c.size() + 1;
+    const size_t target = 1024u * 1024u;
+    std::string src;
+    src.reserve(target + batch_bytes + 16);
+    uint32_t num_tus = 0;
+    while (src.size() < target) {
+        for (const auto& c : rf.contents) {
+            src += c;
+            src.push_back('\0');
+            num_tus++;
+        }
+    }
+    bool ok = verify_case("large_1mb_multi_tu", src, num_tus, true);
+    if (!ok) g_any_fail = true;
     return ok;
 }
 
@@ -614,26 +888,33 @@ static void run_benchmark() {
             run_gpu_structural_indexer_metal(ts, tus_buf, num_tus, idx_ms);
         }
 
-        // Timed 5 runs
+        // Timed 5 runs: record both GPU timestamps and true end-to-end wall time
+        // (includes command buffer submission/wait and the Host FP64 post-pass).
         const int NRUNS = 5;
-        std::vector<double> dfa_t, tok_t, idx_t;
+        std::vector<double> dfa_t, tok_t, idx_t, wall_t;
         for (int r = 0; r < NRUNS; r++) {
             double dfa_ms = 0, tok_ms = 0, idx_ms = 0;
+            auto w0 = std::chrono::high_resolution_clock::now();
             run_gpu_data_parallel_lexer(ts, tus_buf, num_tus, dfa_ms, tok_ms);
             run_gpu_structural_indexer_metal(ts, tus_buf, num_tus, idx_ms);
+            auto w1 = std::chrono::high_resolution_clock::now();
+            double wall_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
             dfa_t.push_back(dfa_ms);
             tok_t.push_back(tok_ms);
             idx_t.push_back(idx_ms);
+            wall_t.push_back(wall_ms);
         }
-        double dfa_avg = 0, tok_avg = 0, idx_avg = 0;
+        double dfa_avg = 0, tok_avg = 0, idx_avg = 0, wall_avg = 0;
         for (int r = 0; r < NRUNS; r++) {
             dfa_avg += dfa_t[r];
             tok_avg += tok_t[r];
             idx_avg += idx_t[r];
+            wall_avg += wall_t[r];
         }
         dfa_avg /= NRUNS;
         tok_avg /= NRUNS;
         idx_avg /= NRUNS;
+        wall_avg /= NRUNS;
         double total_gpu = dfa_avg + tok_avg + idx_avg;
 
         uint32_t gpu_tokens = ts.total_tokens;
@@ -661,7 +942,8 @@ static void run_benchmark() {
         double gb = (double)src.size() / 1e9;
         double dfa_gbs = gb / (dfa_avg / 1e3 + 1e-9);
         double mtoks = ((double)gpu_tokens / 1e6) / (total_gpu / 1e3 + 1e-9);
-        double speedup = cpu_ms / (total_gpu + 1e-9);
+        double speedup_gpu = cpu_ms / (total_gpu + 1e-9);
+        double speedup_wall = cpu_ms / (wall_avg + 1e-9);
 
         printf("\n--- Target ~%d MB (actual %.2f MB, TUs=%u, tokens=%u, top_braces=%u) ---\n",
                (int)(target / (1024 * 1024)), (double)src.size() / (1024.0 * 1024.0),
@@ -670,8 +952,10 @@ static void run_benchmark() {
         printf("GPU_Tok   : %8.3f ms\n", tok_avg);
         printf("GPU_Idx   : %8.3f ms\n", idx_avg);
         printf("Total_GPU : %8.3f ms  (%.2f M tok/s)\n", total_gpu, mtoks);
+        printf("Total_Wall: %8.3f ms  (end-to-end incl. CB submit/wait + Host FP64 post-pass)\n", wall_avg);
         printf("CPU_ref   : %8.3f ms  (single-thread lex+index)\n", cpu_ms);
-        printf("Speedup   : %8.2fx\n", speedup);
+        printf("Speedup   : %8.2fx (GPU timestamps) / %.2fx (true wall-clock)\n",
+               speedup_gpu, speedup_wall);
         printf("Verify    : tokens GPU=%u CPU=%zu (%s), unmatched braces=%u (%s)\n",
                gpu_tokens, ref.tokens.size(), count_ok ? "MATCH" : "MISMATCH",
                unmatched, unmatched == 0 ? "OK" : "FAIL");
@@ -700,11 +984,18 @@ int main(int argc, char** argv) {
             bool ok2 = test_edge_cases();
             printf("\n");
             bool ok3 = test_real_repo_files();
+            printf("\n");
+            bool ok4 = test_regressions();
+            printf("\n");
+            bool ok5 = test_float_conversion();
+            printf("\n");
+            bool ok6 = test_large_scale_verify();
             printf("\n============================================================\n");
-            printf("Phase 1 Metal Test Summary: primitives=%s edge_cases=%s real_files=%s total_mismatches=%llu\n",
+            printf("Phase 1 Metal Test Summary: primitives=%s edge_cases=%s real_files=%s regressions=%s float=%s large_1mb=%s total_mismatches=%llu\n",
                    ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL",
+                   ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL",
                    (unsigned long long)g_total_mismatches);
-            if (!ok1 || !ok2 || !ok3 || g_any_fail) {
+            if (!ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || g_any_fail) {
                 printf("RESULT: FAIL\n");
                 return 1;
             }

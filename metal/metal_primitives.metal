@@ -105,12 +105,15 @@ kernel void k_add_block_prefix_dfa(device ulong* dst [[buffer(0)]],
 // ============================================================
 
 // 256 threads/block, 1 element/thread. Computes per-block histogram and
-// stable intra-block rank for each element's 4-bit digit.
+// stable intra-block rank for each element's 4-bit digit (masked to the
+// remaining end_bit on partial passes). Uses ballot+popcount instead of 16
+// prefix sums.
 kernel void k_radix_hist_rank(device const uint* keys [[buffer(0)]],
                               device uint* ranks [[buffer(1)]],
                               device uint* hist [[buffer(2)]],
                               constant uint& n [[buffer(3)]],
                               constant uint& shift [[buffer(4)]],
+                              constant uint& mask [[buffer(5)]],
                               uint tid [[thread_position_in_threadgroup]],
                               uint gid [[thread_position_in_grid]],
                               uint bid [[threadgroup_position_in_grid]])
@@ -122,14 +125,59 @@ kernel void k_radix_hist_rank(device const uint* keys [[buffer(0)]],
     uint group = tid >> 5u;
     bool active = (gid < n);
     uint key = active ? keys[gid] : 0u;
-    uint digit = (key >> shift) & 15u;
+    uint digit = (key >> shift) & mask;
     uint rank_in_group = 0u;
+    uint lane_mask = (1u << lane) - 1u;
 
     for (uint d = 0u; d < 16u; d++) {
-        uint ind = (active && digit == d) ? 1u : 0u;
-        uint ex = simd_prefix_exclusive_sum(ind);
-        rank_in_group = (active && digit == d) ? ex : rank_in_group;
-        if (lane == 31u) s_hist[group * 16u + d] = ex + ind;
+        bool match = active && (digit == d);
+        uint bm = static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot(match)));
+        if (match) rank_in_group = popcount(bm & lane_mask);
+        if (lane == 31u) s_hist[group * 16u + d] = popcount(bm);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {
+        uint run = 0u;
+        for (uint g = 0u; g < 8u; g++) {
+            uint v = s_hist[g * 16u + tid];
+            s_goff[g * 16u + tid] = run;
+            run += v;
+        }
+        hist[bid * 16u + tid] = run;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (active) ranks[gid] = s_goff[group * 16u + digit] + rank_in_group;
+}
+
+// 64-bit key variant for the wide structural-indexer key fallback.
+kernel void k_radix_hist_rank_u64(device const ulong* keys [[buffer(0)]],
+                                  device uint* ranks [[buffer(1)]],
+                                  device uint* hist [[buffer(2)]],
+                                  constant uint& n [[buffer(3)]],
+                                  constant uint& shift [[buffer(4)]],
+                                  constant uint& mask [[buffer(5)]],
+                                  uint tid [[thread_position_in_threadgroup]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint bid [[threadgroup_position_in_grid]])
+{
+    threadgroup uint s_hist[8 * 16];
+    threadgroup uint s_goff[8 * 16];
+
+    uint lane  = tid & 31u;
+    uint group = tid >> 5u;
+    bool active = (gid < n);
+    ulong key = active ? keys[gid] : 0UL;
+    uint digit = (uint)((key >> shift) & (ulong)mask);
+    uint rank_in_group = 0u;
+    uint lane_mask = (1u << lane) - 1u;
+
+    for (uint d = 0u; d < 16u; d++) {
+        bool match = active && (digit == d);
+        uint bm = static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot(match)));
+        if (match) rank_in_group = popcount(bm & lane_mask);
+        if (lane == 31u) s_hist[group * 16u + d] = popcount(bm);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -209,12 +257,13 @@ kernel void k_radix_scatter_keys(device const uint* keys_in [[buffer(0)]],
                                  device uint* keys_out [[buffer(4)]],
                                  constant uint& n [[buffer(5)]],
                                  constant uint& shift [[buffer(6)]],
+                                 constant uint& mask [[buffer(7)]],
                                  uint gid [[thread_position_in_grid]],
                                  uint bid [[threadgroup_position_in_grid]])
 {
     if (gid >= n) return;
     uint key = keys_in[gid];
-    uint digit = (key >> shift) & 15u;
+    uint digit = (key >> shift) & mask;
     uint pos = bin_offsets[digit] + hist[bid * 16u + digit] + ranks[gid];
     keys_out[pos] = key;
 }
@@ -228,12 +277,34 @@ kernel void k_radix_scatter_pairs(device const uint* keys_in [[buffer(0)]],
                                   device uint* vals_out [[buffer(6)]],
                                   constant uint& n [[buffer(7)]],
                                   constant uint& shift [[buffer(8)]],
+                                  constant uint& mask [[buffer(9)]],
                                   uint gid [[thread_position_in_grid]],
                                   uint bid [[threadgroup_position_in_grid]])
 {
     if (gid >= n) return;
     uint key = keys_in[gid];
-    uint digit = (key >> shift) & 15u;
+    uint digit = (key >> shift) & mask;
+    uint pos = bin_offsets[digit] + hist[bid * 16u + digit] + ranks[gid];
+    keys_out[pos] = key;
+    vals_out[pos] = vals_in[gid];
+}
+
+kernel void k_radix_scatter_pairs_u64(device const ulong* keys_in [[buffer(0)]],
+                                      device const uint* vals_in [[buffer(1)]],
+                                      device const uint* ranks [[buffer(2)]],
+                                      device const uint* hist [[buffer(3)]],
+                                      device const uint* bin_offsets [[buffer(4)]],
+                                      device ulong* keys_out [[buffer(5)]],
+                                      device uint* vals_out [[buffer(6)]],
+                                      constant uint& n [[buffer(7)]],
+                                      constant uint& shift [[buffer(8)]],
+                                      constant uint& mask [[buffer(9)]],
+                                      uint gid [[thread_position_in_grid]],
+                                      uint bid [[threadgroup_position_in_grid]])
+{
+    if (gid >= n) return;
+    ulong key = keys_in[gid];
+    uint digit = (uint)((key >> shift) & (ulong)mask);
     uint pos = bin_offsets[digit] + hist[bid * 16u + digit] + ranks[gid];
     keys_out[pos] = key;
     vals_out[pos] = vals_in[gid];

@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <chrono>
+#include <mutex>
 
 #ifndef METAL_SRC_DIR
 #define METAL_SRC_DIR "metal"
@@ -12,23 +13,31 @@
 // Runtime context / shader loading / timing
 // ============================================================
 
+std::mutex& metal_global_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 MetalContext& metal_ctx() {
     static MetalContext* ctx = nullptr;
-    if (!ctx) {
+    static std::once_flag once;
+    std::call_once(once, [] {
         ctx = new MetalContext();
+        // MTLCreateSystemDefaultDevice() returns a +1 retained object under MRC.
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
             fprintf(stderr, "[Metal] MTLCreateSystemDefaultDevice() returned nil (no Metal GPU)\n");
             exit(1);
         }
-        ctx->dev = [dev retain];
-        id<MTLCommandQueue> q = [ctx->dev newCommandQueue];
+        ctx->dev = dev;
+        // newCommandQueue also returns a +1 retained object under MRC.
+        id<MTLCommandQueue> q = [dev newCommandQueue];
         if (!q) {
             fprintf(stderr, "[Metal] failed to create command queue\n");
             exit(1);
         }
-        ctx->queue = [q retain];
-    }
+        ctx->queue = q;
+    });
     return *ctx;
 }
 
@@ -138,17 +147,23 @@ static inline void metal_blit_copy(id<MTLCommandBuffer> cb,
     [blit endEncoding];
 }
 
+static inline void metal_enc_barrier(id<MTLComputeCommandEncoder> enc) {
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
 // ============================================================
 // MetalPrimitives
 // ============================================================
 
+static MetalPrimitives* g_metal_prim = nullptr;
+static std::once_flag g_metal_prim_once;
+
 MetalPrimitives& metal_prim() {
-    static MetalPrimitives* p = nullptr;
-    if (!p) {
-        p = new MetalPrimitives();
-        p->init();
-    }
-    return *p;
+    std::call_once(g_metal_prim_once, [] {
+        g_metal_prim = new MetalPrimitives();
+        g_metal_prim->init();
+    });
+    return *g_metal_prim;
 }
 
 void MetalPrimitives::init() {
@@ -160,10 +175,13 @@ void MetalPrimitives::init() {
     p_scan_block_dfa    = metal_make_pipeline(dev, lib, "k_scan_block_dfa");
     p_add_block_dfa     = metal_make_pipeline(dev, lib, "k_add_block_prefix_dfa");
     p_radix_hist_rank   = metal_make_pipeline(dev, lib, "k_radix_hist_rank");
+    p_radix_hist_rank_u64 = metal_make_pipeline(dev, lib, "k_radix_hist_rank_u64");
     p_radix_scan_bins   = metal_make_pipeline(dev, lib, "k_radix_scan_bins");
     p_radix_bin_offsets = metal_make_pipeline(dev, lib, "k_radix_bin_offsets");
     p_radix_scatter_keys  = metal_make_pipeline(dev, lib, "k_radix_scatter_keys");
     p_radix_scatter_pairs = metal_make_pipeline(dev, lib, "k_radix_scatter_pairs");
+    p_radix_scatter_pairs_u64 = metal_make_pipeline(dev, lib, "k_radix_scatter_pairs_u64");
+    [lib release];
     initialized = true;
 }
 
@@ -197,6 +215,9 @@ void MetalPrimitives::enc_exclusive_sum_u32(
         if (l >= 1) scan_out[0][l].ensure(dev, (size_t)sizes[l] * sizeof(uint32_t));
     }
 
+    // Single encoder reused across all dependent scan passes.
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    int dispatch_idx = 0;
     for (int l = 0; l <= L; l++) {
         id<MTLBuffer> in_b  = (l == 0) ? src : scan_sum[0][l - 1].buf;
         id<MTLBuffer> out_b = (l == 0) ? dst : scan_out[0][l].buf;
@@ -204,7 +225,7 @@ void MetalPrimitives::enc_exclusive_sum_u32(
         uint32_t grid = (sizes[l] + 255u) >> 8u;
         uint32_t len = sizes[l];
 
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (dispatch_idx > 0) metal_enc_barrier(enc);
         [enc setComputePipelineState:p_scan_block];
         [enc setBuffer:in_b  offset:0 atIndex:0];
         [enc setBuffer:out_b offset:0 atIndex:1];
@@ -212,7 +233,7 @@ void MetalPrimitives::enc_exclusive_sum_u32(
         [enc setBytes:&len length:sizeof(len) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(grid, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
+        dispatch_idx++;
     }
 
     for (int l = L - 1; l >= 0; l--) {
@@ -221,15 +242,15 @@ void MetalPrimitives::enc_exclusive_sum_u32(
         uint32_t len = sizes[l];
         uint32_t grid = (sizes[l] + 255u) >> 8u;
 
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        metal_enc_barrier(enc);
         [enc setComputePipelineState:p_add_block];
         [enc setBuffer:out_b  offset:0 atIndex:0];
         [enc setBuffer:pref_b offset:0 atIndex:1];
         [enc setBytes:&len length:sizeof(len) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(grid, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
     }
+    [enc endEncoding];
 }
 
 void MetalPrimitives::enc_exclusive_sum_i32(
@@ -266,6 +287,8 @@ void MetalPrimitives::enc_exclusive_scan_dfa(
         if (l >= 1) scan_out[1][l].ensure(dev, (size_t)sizes[l] * sizeof(uint64_t));
     }
 
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    int dispatch_idx = 0;
     for (int l = 0; l <= L; l++) {
         id<MTLBuffer> in_b  = (l == 0) ? src : scan_sum[1][l - 1].buf;
         id<MTLBuffer> out_b = (l == 0) ? dst : scan_out[1][l].buf;
@@ -273,7 +296,7 @@ void MetalPrimitives::enc_exclusive_scan_dfa(
         uint32_t grid = (sizes[l] + 255u) >> 8u;
         uint32_t len = sizes[l];
 
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (dispatch_idx > 0) metal_enc_barrier(enc);
         [enc setComputePipelineState:p_scan_block_dfa];
         [enc setBuffer:in_b  offset:0 atIndex:0];
         [enc setBuffer:out_b offset:0 atIndex:1];
@@ -281,7 +304,7 @@ void MetalPrimitives::enc_exclusive_scan_dfa(
         [enc setBytes:&len length:sizeof(len) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(grid, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
+        dispatch_idx++;
     }
 
     for (int l = L - 1; l >= 0; l--) {
@@ -290,15 +313,15 @@ void MetalPrimitives::enc_exclusive_scan_dfa(
         uint32_t len = sizes[l];
         uint32_t grid = (sizes[l] + 255u) >> 8u;
 
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        metal_enc_barrier(enc);
         [enc setComputePipelineState:p_add_block_dfa];
         [enc setBuffer:out_b  offset:0 atIndex:0];
         [enc setBuffer:pref_b offset:0 atIndex:1];
         [enc setBytes:&len length:sizeof(len) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(grid, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
     }
+    [enc endEncoding];
 }
 
 void MetalPrimitives::enc_radix_sort_keys_u32(
@@ -322,8 +345,12 @@ void MetalPrimitives::enc_radix_sort_keys_u32(
     id<MTLBuffer> cur = keys_in;
     bool need_copy = false;
 
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    int dispatch_idx = 0;
+
     for (uint32_t pass = 0; pass < 8u; pass++) {
         uint32_t shift = pass * 4u;
+        uint32_t mask = 15u;
         id<MTLBuffer> dest;
         if (pass == 7u) {
             if (keys_out != cur) {
@@ -336,49 +363,49 @@ void MetalPrimitives::enc_radix_sort_keys_u32(
             dest = (pass % 2u == 0u) ? kA : kB;
         }
 
-        id<MTLComputeCommandEncoder> e1 = [cb computeCommandEncoder];
-        [e1 setComputePipelineState:p_radix_hist_rank];
-        [e1 setBuffer:cur offset:0 atIndex:0];
-        [e1 setBuffer:radix_ranks.buf offset:0 atIndex:1];
-        [e1 setBuffer:radix_hist.buf offset:0 atIndex:2];
-        [e1 setBytes:&n length:sizeof(n) atIndex:3];
-        [e1 setBytes:&shift length:sizeof(shift) atIndex:4];
-        [e1 dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [e1 endEncoding];
+        if (dispatch_idx > 0) metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_hist_rank];
+        [enc setBuffer:cur offset:0 atIndex:0];
+        [enc setBuffer:radix_ranks.buf offset:0 atIndex:1];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:2];
+        [enc setBytes:&n length:sizeof(n) atIndex:3];
+        [enc setBytes:&shift length:sizeof(shift) atIndex:4];
+        [enc setBytes:&mask length:sizeof(mask) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        id<MTLComputeCommandEncoder> e2 = [cb computeCommandEncoder];
-        [e2 setComputePipelineState:p_radix_scan_bins];
-        [e2 setBuffer:radix_hist.buf offset:0 atIndex:0];
-        [e2 setBytes:&num_blocks length:sizeof(num_blocks) atIndex:1];
-        [e2 dispatchThreadgroups:MTLSizeMake(16, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [e2 endEncoding];
+        metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_scan_bins];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:0];
+        [enc setBytes:&num_blocks length:sizeof(num_blocks) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        id<MTLComputeCommandEncoder> e2b = [cb computeCommandEncoder];
-        [e2b setComputePipelineState:p_radix_bin_offsets];
-        [e2b setBuffer:radix_hist.buf offset:0 atIndex:0];
-        [e2b setBuffer:radix_bin_offsets.buf offset:0 atIndex:1];
-        [e2b setBytes:&num_blocks length:sizeof(num_blocks) atIndex:2];
-        [e2b dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-               threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
-        [e2b endEncoding];
+        metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_bin_offsets];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:0];
+        [enc setBuffer:radix_bin_offsets.buf offset:0 atIndex:1];
+        [enc setBytes:&num_blocks length:sizeof(num_blocks) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
 
-        id<MTLComputeCommandEncoder> e3 = [cb computeCommandEncoder];
-        [e3 setComputePipelineState:p_radix_scatter_keys];
-        [e3 setBuffer:cur offset:0 atIndex:0];
-        [e3 setBuffer:radix_ranks.buf offset:0 atIndex:1];
-        [e3 setBuffer:radix_hist.buf offset:0 atIndex:2];
-        [e3 setBuffer:radix_bin_offsets.buf offset:0 atIndex:3];
-        [e3 setBuffer:dest offset:0 atIndex:4];
-        [e3 setBytes:&n length:sizeof(n) atIndex:5];
-        [e3 setBytes:&shift length:sizeof(shift) atIndex:6];
-        [e3 dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [e3 endEncoding];
+        metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_scatter_keys];
+        [enc setBuffer:cur offset:0 atIndex:0];
+        [enc setBuffer:radix_ranks.buf offset:0 atIndex:1];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:2];
+        [enc setBuffer:radix_bin_offsets.buf offset:0 atIndex:3];
+        [enc setBuffer:dest offset:0 atIndex:4];
+        [enc setBytes:&n length:sizeof(n) atIndex:5];
+        [enc setBytes:&shift length:sizeof(shift) atIndex:6];
+        [enc setBytes:&mask length:sizeof(mask) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        dispatch_idx = 1;
         cur = dest;
     }
+    [enc endEncoding];
     if (need_copy) metal_blit_copy(cb, keys_out, cur, (size_t)n * sizeof(uint32_t));
 }
 
@@ -413,8 +440,13 @@ void MetalPrimitives::enc_radix_sort_pairs_u32(
     id<MTLBuffer> cur_k = keys_in, cur_v = vals_in;
     bool copy_k = false, copy_v = false;
 
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    int dispatch_idx = 0;
+
     for (uint32_t pass = 0; pass < passes; pass++) {
         uint32_t shift = pass * 4u;
+        uint32_t rem = end_bit - shift;
+        uint32_t mask = (rem >= 4u) ? 15u : ((1u << rem) - 1u);
         id<MTLBuffer> dest_k, dest_v;
         bool last = (pass + 1u == passes);
         if (last) {
@@ -436,53 +468,162 @@ void MetalPrimitives::enc_radix_sort_pairs_u32(
             dest_v = even ? vA : vB;
         }
 
-        id<MTLComputeCommandEncoder> e1 = [cb computeCommandEncoder];
-        [e1 setComputePipelineState:p_radix_hist_rank];
-        [e1 setBuffer:cur_k offset:0 atIndex:0];
-        [e1 setBuffer:radix_ranks.buf offset:0 atIndex:1];
-        [e1 setBuffer:radix_hist.buf offset:0 atIndex:2];
-        [e1 setBytes:&n length:sizeof(n) atIndex:3];
-        [e1 setBytes:&shift length:sizeof(shift) atIndex:4];
-        [e1 dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [e1 endEncoding];
+        if (dispatch_idx > 0) metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_hist_rank];
+        [enc setBuffer:cur_k offset:0 atIndex:0];
+        [enc setBuffer:radix_ranks.buf offset:0 atIndex:1];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:2];
+        [enc setBytes:&n length:sizeof(n) atIndex:3];
+        [enc setBytes:&shift length:sizeof(shift) atIndex:4];
+        [enc setBytes:&mask length:sizeof(mask) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        id<MTLComputeCommandEncoder> e2 = [cb computeCommandEncoder];
-        [e2 setComputePipelineState:p_radix_scan_bins];
-        [e2 setBuffer:radix_hist.buf offset:0 atIndex:0];
-        [e2 setBytes:&num_blocks length:sizeof(num_blocks) atIndex:1];
-        [e2 dispatchThreadgroups:MTLSizeMake(16, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [e2 endEncoding];
+        metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_scan_bins];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:0];
+        [enc setBytes:&num_blocks length:sizeof(num_blocks) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        id<MTLComputeCommandEncoder> e2b = [cb computeCommandEncoder];
-        [e2b setComputePipelineState:p_radix_bin_offsets];
-        [e2b setBuffer:radix_hist.buf offset:0 atIndex:0];
-        [e2b setBuffer:radix_bin_offsets.buf offset:0 atIndex:1];
-        [e2b setBytes:&num_blocks length:sizeof(num_blocks) atIndex:2];
-        [e2b dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-               threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
-        [e2b endEncoding];
+        metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_bin_offsets];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:0];
+        [enc setBuffer:radix_bin_offsets.buf offset:0 atIndex:1];
+        [enc setBytes:&num_blocks length:sizeof(num_blocks) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
 
-        id<MTLComputeCommandEncoder> e3 = [cb computeCommandEncoder];
-        [e3 setComputePipelineState:p_radix_scatter_pairs];
-        [e3 setBuffer:cur_k offset:0 atIndex:0];
-        [e3 setBuffer:cur_v offset:0 atIndex:1];
-        [e3 setBuffer:radix_ranks.buf offset:0 atIndex:2];
-        [e3 setBuffer:radix_hist.buf offset:0 atIndex:3];
-        [e3 setBuffer:radix_bin_offsets.buf offset:0 atIndex:4];
-        [e3 setBuffer:dest_k offset:0 atIndex:5];
-        [e3 setBuffer:dest_v offset:0 atIndex:6];
-        [e3 setBytes:&n length:sizeof(n) atIndex:7];
-        [e3 setBytes:&shift length:sizeof(shift) atIndex:8];
-        [e3 dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [e3 endEncoding];
+        metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_scatter_pairs];
+        [enc setBuffer:cur_k offset:0 atIndex:0];
+        [enc setBuffer:cur_v offset:0 atIndex:1];
+        [enc setBuffer:radix_ranks.buf offset:0 atIndex:2];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:3];
+        [enc setBuffer:radix_bin_offsets.buf offset:0 atIndex:4];
+        [enc setBuffer:dest_k offset:0 atIndex:5];
+        [enc setBuffer:dest_v offset:0 atIndex:6];
+        [enc setBytes:&n length:sizeof(n) atIndex:7];
+        [enc setBytes:&shift length:sizeof(shift) atIndex:8];
+        [enc setBytes:&mask length:sizeof(mask) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        dispatch_idx = 1;
         cur_k = dest_k;
         cur_v = dest_v;
     }
+    [enc endEncoding];
     if (copy_k) metal_blit_copy(cb, keys_out, cur_k, (size_t)n * sizeof(uint32_t));
+    if (copy_v) metal_blit_copy(cb, vals_out, cur_v, (size_t)n * sizeof(uint32_t));
+}
+
+void MetalPrimitives::enc_radix_sort_pairs_u64(
+    id<MTLCommandBuffer> cb,
+    id<MTLBuffer> keys_in, id<MTLBuffer> keys_out,
+    id<MTLBuffer> vals_in, id<MTLBuffer> vals_out,
+    uint32_t n, uint32_t end_bit)
+{
+    if (n == 0) return;
+    if (end_bit > 64u) end_bit = 64u;
+    uint32_t passes = (end_bit + 3u) >> 2u;
+
+    id<MTLDevice> dev = metal_device();
+    if (n == 1 || passes == 0u) {
+        metal_blit_copy(cb, keys_out, keys_in, (size_t)n * sizeof(uint64_t));
+        metal_blit_copy(cb, vals_out, vals_in, (size_t)n * sizeof(uint32_t));
+        return;
+    }
+
+    uint32_t num_blocks = (n + 255u) >> 8u;
+    radix_keys64_a.ensure(dev, (size_t)n * sizeof(uint64_t));
+    radix_keys64_b.ensure(dev, (size_t)n * sizeof(uint64_t));
+    radix_vals_a.ensure(dev, (size_t)n * sizeof(uint32_t));
+    radix_vals_b.ensure(dev, (size_t)n * sizeof(uint32_t));
+    radix_ranks.ensure(dev, (size_t)n * sizeof(uint32_t));
+    radix_hist.ensure(dev, ((size_t)num_blocks * 16u + 16u) * sizeof(uint32_t));
+    radix_bin_offsets.ensure(dev, 16u * sizeof(uint32_t));
+
+    id<MTLBuffer> kA = radix_keys64_a.buf, kB = radix_keys64_b.buf;
+    id<MTLBuffer> vA = radix_vals_a.buf, vB = radix_vals_b.buf;
+    id<MTLBuffer> cur_k = keys_in, cur_v = vals_in;
+    bool copy_k = false, copy_v = false;
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    int dispatch_idx = 0;
+
+    for (uint32_t pass = 0; pass < passes; pass++) {
+        uint32_t shift = pass * 4u;
+        uint32_t rem = end_bit - shift;
+        uint32_t mask = (rem >= 4u) ? 15u : ((1u << rem) - 1u);
+        id<MTLBuffer> dest_k, dest_v;
+        bool last = (pass + 1u == passes);
+        if (last) {
+            if (keys_out != cur_k) {
+                dest_k = keys_out;
+            } else {
+                dest_k = (cur_k == kA) ? kB : kA;
+                copy_k = true;
+            }
+            if (vals_out != cur_v) {
+                dest_v = vals_out;
+            } else {
+                dest_v = (cur_v == vA) ? vB : vA;
+                copy_v = true;
+            }
+        } else {
+            bool even = ((pass & 1u) == 0u);
+            dest_k = even ? kA : kB;
+            dest_v = even ? vA : vB;
+        }
+
+        if (dispatch_idx > 0) metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_hist_rank_u64];
+        [enc setBuffer:cur_k offset:0 atIndex:0];
+        [enc setBuffer:radix_ranks.buf offset:0 atIndex:1];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:2];
+        [enc setBytes:&n length:sizeof(n) atIndex:3];
+        [enc setBytes:&shift length:sizeof(shift) atIndex:4];
+        [enc setBytes:&mask length:sizeof(mask) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_scan_bins];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:0];
+        [enc setBytes:&num_blocks length:sizeof(num_blocks) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_bin_offsets];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:0];
+        [enc setBuffer:radix_bin_offsets.buf offset:0 atIndex:1];
+        [enc setBytes:&num_blocks length:sizeof(num_blocks) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+
+        metal_enc_barrier(enc);
+        [enc setComputePipelineState:p_radix_scatter_pairs_u64];
+        [enc setBuffer:cur_k offset:0 atIndex:0];
+        [enc setBuffer:cur_v offset:0 atIndex:1];
+        [enc setBuffer:radix_ranks.buf offset:0 atIndex:2];
+        [enc setBuffer:radix_hist.buf offset:0 atIndex:3];
+        [enc setBuffer:radix_bin_offsets.buf offset:0 atIndex:4];
+        [enc setBuffer:dest_k offset:0 atIndex:5];
+        [enc setBuffer:dest_v offset:0 atIndex:6];
+        [enc setBytes:&n length:sizeof(n) atIndex:7];
+        [enc setBytes:&shift length:sizeof(shift) atIndex:8];
+        [enc setBytes:&mask length:sizeof(mask) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        dispatch_idx = 1;
+        cur_k = dest_k;
+        cur_v = dest_v;
+    }
+    [enc endEncoding];
+    if (copy_k) metal_blit_copy(cb, keys_out, cur_k, (size_t)n * sizeof(uint64_t));
     if (copy_v) metal_blit_copy(cb, vals_out, cur_v, (size_t)n * sizeof(uint32_t));
 }
 
@@ -492,6 +633,7 @@ void MetalPrimitives::enc_radix_sort_pairs_u32(
 
 void exclusive_sum_u32(id<MTLBuffer> src, id<MTLBuffer> dst, uint32_t n) {
     @autoreleasepool {
+        std::lock_guard<std::mutex> lk(metal_global_mutex());
         MetalPrimitives& mp = metal_prim();
         id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
         mp.enc_exclusive_sum_u32(cb, src, dst, n);
@@ -501,6 +643,7 @@ void exclusive_sum_u32(id<MTLBuffer> src, id<MTLBuffer> dst, uint32_t n) {
 
 void exclusive_sum_i32(id<MTLBuffer> src, id<MTLBuffer> dst, uint32_t n) {
     @autoreleasepool {
+        std::lock_guard<std::mutex> lk(metal_global_mutex());
         MetalPrimitives& mp = metal_prim();
         id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
         mp.enc_exclusive_sum_i32(cb, src, dst, n);
@@ -510,6 +653,7 @@ void exclusive_sum_i32(id<MTLBuffer> src, id<MTLBuffer> dst, uint32_t n) {
 
 void exclusive_scan_dfa(id<MTLBuffer> src, id<MTLBuffer> dst, uint32_t n) {
     @autoreleasepool {
+        std::lock_guard<std::mutex> lk(metal_global_mutex());
         MetalPrimitives& mp = metal_prim();
         id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
         mp.enc_exclusive_scan_dfa(cb, src, dst, n);
@@ -519,6 +663,7 @@ void exclusive_scan_dfa(id<MTLBuffer> src, id<MTLBuffer> dst, uint32_t n) {
 
 void radix_sort_keys_u32(id<MTLBuffer> keys_in, id<MTLBuffer> keys_out, uint32_t n) {
     @autoreleasepool {
+        std::lock_guard<std::mutex> lk(metal_global_mutex());
         MetalPrimitives& mp = metal_prim();
         id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
         mp.enc_radix_sort_keys_u32(cb, keys_in, keys_out, n);
@@ -530,9 +675,22 @@ void radix_sort_pairs_u32(id<MTLBuffer> keys_in, id<MTLBuffer> keys_out,
                           id<MTLBuffer> vals_in, id<MTLBuffer> vals_out,
                           uint32_t n, uint32_t end_bit) {
     @autoreleasepool {
+        std::lock_guard<std::mutex> lk(metal_global_mutex());
         MetalPrimitives& mp = metal_prim();
         id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
         mp.enc_radix_sort_pairs_u32(cb, keys_in, keys_out, vals_in, vals_out, n, end_bit);
+        metal_commit_wait(cb);
+    }
+}
+
+void radix_sort_pairs_u64(id<MTLBuffer> keys_in, id<MTLBuffer> keys_out,
+                          id<MTLBuffer> vals_in, id<MTLBuffer> vals_out,
+                          uint32_t n, uint32_t end_bit) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lk(metal_global_mutex());
+        MetalPrimitives& mp = metal_prim();
+        id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
+        mp.enc_radix_sort_pairs_u64(cb, keys_in, keys_out, vals_in, vals_out, n, end_bit);
         metal_commit_wait(cb);
     }
 }

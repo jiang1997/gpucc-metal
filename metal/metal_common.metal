@@ -179,10 +179,13 @@ enum LexDfaStateM {
     S_CHR   = 5,
     S_CHR_E = 6,
     S_SLASH = 7,
-    S_BSTAR = 8
+    S_BSTAR = 8,
+    S_BOL   = 9,
+    S_DIR   = 10,
+    S_DIR_E = 11
 };
 
-constant ulong DFA_IDENTITY_M = 0x0876543210UL;
+constant ulong DFA_IDENTITY_M = 0xBA9876543210UL;
 
 struct TuDesc {
     uint tu_id;
@@ -207,34 +210,120 @@ inline bool lex_is_id_c(uchar c)   { return ((uint)((c | 32u) - 'a') <= 25u) | (
 inline bool lex_is_digit(uchar c)  { return (uint)(c - '0') <= 9u; }
 inline bool lex_is_xdigit(uchar c) { return ((uint)(c - '0') <= 9u) | ((uint)((c | 32u) - 'a') <= 5u); }
 
+// Fast single-character DFA transition (equivalent to dfa_apply(dfa_char_trans(c), st)
+// but avoids materializing the 48-bit transition function for one char).
+inline uchar lex_step(uchar st, uchar c) {
+    if (c == 0u) return S_BOL;
+    if (st == S_DIR) {
+        if (c == '\n') return S_BOL;
+        if (c == '\\') return S_DIR_E;
+        return S_DIR;
+    }
+    if (st == S_DIR_E) {
+        if (c == '\n') return S_DIR;
+        if (c == '\r') return S_DIR_E;
+        return S_DIR;
+    }
+    if (st == S_BOL) {
+        if (c == '#') return S_DIR;
+        st = S_CODE;
+    }
+    if (c == '\n') {
+        if (st == S_BCOM) return S_BCOM;
+        if (st == S_STR_E) return S_STR;
+        if (st == S_CHR_E) return S_CHR;
+        return S_BOL;
+    }
+    switch ((int)st) {
+        case S_CODE:
+            if (c == '/') return S_SLASH;
+            if (c == '"') return S_STR;
+            if (c == '\'') return S_CHR;
+            return S_CODE;
+        case S_SLASH:
+            if (c == '/') return S_LCOM;
+            if (c == '*') return S_BCOM;
+            return S_CODE;
+        case S_LCOM:
+            return S_LCOM;
+        case S_BCOM:
+            if (c == '*') return S_BSTAR;
+            return S_BCOM;
+        case S_BSTAR:
+            if (c == '/') return S_CODE;
+            if (c == '*') return S_BSTAR;
+            return S_BCOM;
+        case S_STR:
+            if (c == '"') return S_CODE;
+            if (c == '\\') return S_STR_E;
+            return S_STR;
+        case S_STR_E:
+            return S_STR;
+        case S_CHR:
+            if (c == '\'') return S_CODE;
+            if (c == '\\') return S_CHR_E;
+            return S_CHR;
+        case S_CHR_E:
+            return S_CHR;
+        default:
+            return S_CODE;
+    }
+}
+
 // ============================================================
-// 9-State DFA transition monoid
+// 12-State DFA transition monoid (48 bits)
 // ============================================================
 inline ulong dfa_pack(
     ulong s0, ulong s1, ulong s2, ulong s3,
-    ulong s4, ulong s5, ulong s6, ulong s7, ulong s8)
+    ulong s4, ulong s5, ulong s6, ulong s7, ulong s8,
+    ulong s9, ulong s10, ulong s11)
 {
     return (s0) | (s1 << 4) | (s2 << 8) | (s3 << 12) | (s4 << 16) |
-           (s5 << 20) | (s6 << 24) | (s7 << 28) | (s8 << 32);
+           (s5 << 20) | (s6 << 24) | (s7 << 28) | (s8 << 32) |
+           (s9 << 36) | (s10 << 40) | (s11 << 44);
 }
 
+// State order: CODE, LCOM, BCOM, STR, STR_E, CHR, CHR_E, SLASH, BSTAR, BOL, DIR, DIR_E
 inline ulong dfa_char_trans(uchar c) {
     switch (c) {
-        case '/':  return dfa_pack(S_SLASH, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR, S_LCOM, S_CODE);
-        case '*':  return dfa_pack(S_CODE,  S_LCOM, S_BSTAR, S_STR, S_STR, S_CHR, S_CHR, S_BCOM, S_BSTAR);
-        case '"':  return dfa_pack(S_STR,   S_LCOM, S_BCOM, S_CODE, S_STR, S_CHR, S_CHR, S_STR,  S_BCOM);
-        case '\'': return dfa_pack(S_CHR,   S_LCOM, S_BCOM, S_STR,  S_STR, S_CODE, S_CHR, S_CHR, S_BCOM);
-        case '\\': return dfa_pack(S_CODE,  S_LCOM, S_BCOM, S_STR_E, S_STR, S_CHR_E, S_CHR, S_CODE, S_BCOM);
-        case '\n': return dfa_pack(S_CODE,  S_CODE, S_BCOM, S_CODE, S_STR, S_CODE, S_CHR, S_CODE, S_BCOM);
-        case '\0': return dfa_pack(S_CODE,  S_CODE, S_CODE, S_CODE, S_CODE, S_CODE, S_CODE, S_CODE, S_CODE);
-        default:   return dfa_pack(S_CODE,  S_LCOM, S_BCOM, S_STR,  S_STR, S_CHR,  S_CHR, S_CODE, S_BCOM);
+        case '/':
+            return dfa_pack(S_SLASH, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR,
+                            S_LCOM, S_CODE, S_SLASH, S_DIR, S_DIR);
+        case '*':
+            return dfa_pack(S_CODE, S_LCOM, S_BSTAR, S_STR, S_STR, S_CHR, S_CHR,
+                            S_BCOM, S_BSTAR, S_CODE, S_DIR, S_DIR);
+        case '"':
+            return dfa_pack(S_STR, S_LCOM, S_BCOM, S_CODE, S_STR, S_CHR, S_CHR,
+                            S_STR, S_BCOM, S_STR, S_DIR, S_DIR);
+        case '\'':
+            return dfa_pack(S_CHR, S_LCOM, S_BCOM, S_STR, S_STR, S_CODE, S_CHR,
+                            S_CHR, S_BCOM, S_CHR, S_DIR, S_DIR);
+        case '\\':
+            return dfa_pack(S_CODE, S_LCOM, S_BCOM, S_STR_E, S_STR, S_CHR_E, S_CHR,
+                            S_CODE, S_BCOM, S_CODE, S_DIR_E, S_DIR);
+        case '\n':
+            return dfa_pack(S_BOL, S_BOL, S_BCOM, S_BOL, S_STR, S_BOL, S_CHR,
+                            S_BOL, S_BCOM, S_BOL, S_BOL, S_DIR);
+        case '\r':
+            return dfa_pack(S_CODE, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR,
+                            S_CODE, S_BCOM, S_CODE, S_DIR, S_DIR_E);
+        case '\0':
+            return dfa_pack(S_BOL, S_BOL, S_BOL, S_BOL, S_BOL, S_BOL, S_BOL,
+                            S_BOL, S_BOL, S_BOL, S_BOL, S_BOL);
+        case '#':
+            return dfa_pack(S_CODE, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR,
+                            S_CODE, S_BCOM, S_DIR, S_DIR, S_DIR);
+        default:
+            return dfa_pack(S_CODE, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR,
+                            S_CODE, S_BCOM, S_CODE, S_DIR, S_DIR);
     }
 }
 
 // op(f, g): apply f first, then g (non-commutative!)
 inline ulong dfa_compose(ulong f, ulong g) {
     ulong r = 0;
-    for (int s = 0; s < 9; s++) {
+    #pragma unroll
+    for (int s = 0; s < 12; s++) {
         uint mid = (uint)((f >> (s * 4)) & 0xFUL);
         ulong dst = (g >> (mid * 4)) & 0xFUL;
         r |= (dst << (s * 4));
