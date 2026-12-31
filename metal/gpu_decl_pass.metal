@@ -95,6 +95,8 @@ struct DeclAttrs {
     uint packed;
     uint weak;
     uint aligned;
+    uint alias_off;
+    uint alias_len;
 };
 
 struct DeclEnv {
@@ -270,6 +272,17 @@ inline void decl_parse_attributes(device DeclEnv* E, thread uint* io_pos, thread
                             q++;
                             if (dtk(E, q) == (uchar)TK_LPAREN) {
                                 uint sm = decl_find_match(E, q);
+                                uint sq = q + 1u;
+                                while (sq < sm) {
+                                    if (dtk(E, sq) == (uchar)TK_STR) {
+                                        uint so = E->tok_off[sq], slen = E->tok_len[sq];
+                                        uint qoff = so;
+                                        while (slen > 0u && E->src[qoff] != (uchar)'"') { qoff++; slen--; }
+                                        if (slen >= 2u) { attrs->alias_off = qoff + 1u; attrs->alias_len = slen - 2u; }
+                                        break;
+                                    }
+                                    sq++;
+                                }
                                 q = sm + 1u;
                             }
                         } else {
@@ -675,7 +688,7 @@ inline ExprVal decl_ex_ternary(device DeclEnv* E, ExprVal cond, ExprVal a, ExprV
 // ============================================================
 inline uint lst_looks_like_type_start(device DeclEnv* E, uint pos);
 
-inline uint decl_resolve_spec_flags(uint spec) {
+inline uint decl_resolve_spec_flags(uint spec, uint opts_flags) {
     // spec bits: 1 void, 2 bool, 4 char, 8 short, 16 int, 32 long, 64 llong,
     // 128 float, 256 double, 512 signed, 1024 unsigned, 2048 int128,
     // 4096 va_list, 8192 longdouble inferred by long+double
@@ -693,7 +706,11 @@ inline uint decl_resolve_spec_flags(uint spec) {
         if (spec & (S_LONG | S_LLONG)) return TID_F80;
         return TID_F64;
     }
-    if (spec & S_CHAR) return uns ? TID_U8 : TID_I8;
+    if (spec & S_CHAR) {
+        if (spec & S_UNSIGNED) return TID_U8;
+        if (spec & S_SIGNED) return TID_I8;
+        return ((opts_flags & 1u) != 0u) ? TID_U8 : TID_I8;
+    }
     if (spec & S_I128) return uns ? TID_U128 : TID_I128;
     if (spec & (S_LLONG)) return uns ? TID_U64 : TID_I64;
     if (spec & S_LONG) return uns ? TID_U64 : TID_I64;
@@ -773,7 +790,7 @@ inline uint lst_parse_specs(device DeclEnv* E, uint pos, thread uint* out_pos) {
         }
         break;
     }
-    if (base == 0xFFFFFFFFu) base = decl_resolve_spec_flags(spec);
+    if (base == 0xFFFFFFFFu) base = decl_resolve_spec_flags(spec, E->sl->opts_flags);
     *out_pos = p;
     return base;
 }
@@ -1809,7 +1826,7 @@ inline uint decl_specs_simple(device DeclEnv* E, uint pos, uint limit, thread ui
         }
         break;
     }
-    if (base == 0xFFFFFFFFu) base = decl_resolve_spec_flags(spec);
+    if (base == 0xFFFFFFFFu) base = decl_resolve_spec_flags(spec, E->sl->opts_flags);
     if (base == 0xFFFFFFFFu) base = TID_I32;
     *out_pos = p;
     return base;
@@ -2202,8 +2219,8 @@ inline uint decl_make_str_sym(device DeclEnv* E, uint rodata_off) {
     rec.is_synth_name = 1u;
     rec.is_tentative = 0u;
     rec.align = 0u;
-    rec._pad[0] = 0u;
-    rec._pad[1] = 0u;
+    rec.is_alias = 0u;
+    rec._pad = 0u;
     return tu_insert_sym(sl, E->syms, E->sym_hash, sl->hash_cap, h, rec);
 }
 
@@ -2962,8 +2979,8 @@ inline uint decl_upsert_source_sym(device DeclEnv* E, uint name_off, uint name_l
     rec.is_synth_name = 0u;
     rec.is_tentative = 0u;
     rec.align = 0u;
-    rec._pad[0] = 0u;
-    rec._pad[1] = 0u;
+    rec.is_alias = 0u;
+    rec._pad = 0u;
     return tu_insert_sym(E->sl, E->syms, E->sym_hash, E->sl->hash_cap, hash, rec);
 }
 
@@ -3428,7 +3445,7 @@ kernel void k_decl_pass_metal(
                                 rec.is_defined = 1u; rec.is_referenced = 0u;
                                 rec.is_weak = 0u; rec.is_synth_name = 0u;
                                 rec.is_tentative = 0u; rec.align = 0u;
-                                rec._pad[0] = 0u; rec._pad[1] = 0u;
+                                rec.is_alias = 0u; rec._pad = 0u;
                                 tu_insert_sym(E->sl, E->syms, E->sym_hash, E->sl->hash_cap, eh, rec);
                             }
                         }
@@ -3557,7 +3574,7 @@ kernel void k_decl_pass_metal(
                 continue;
             }
             uint base = C->base_tid;
-            if (base == 0xFFFFFFFFu) base = decl_resolve_spec_flags(C->spec_flags);
+            if (base == 0xFFFFFFFFu) base = decl_resolve_spec_flags(C->spec_flags, E->sl->opts_flags);
             if (base == 0xFFFFFFFFu) {
                 decl_err(E, DECL_ERR_SYNTAX, pos);
                 C->phase = 0u;
@@ -3602,6 +3619,8 @@ kernel void k_decl_pass_metal(
             at.packed = C->attr_packed;
             at.weak = C->attr_weak;
             at.aligned = C->attr_aligned;
+            at.alias_off = 0u;
+            at.alias_len = 0u;
             uint asm_off = 0u, asm_len = 0u;
             uint ag = 0u;
             while (pos < E->tok_end && ag < 32u) {
@@ -3763,7 +3782,11 @@ kernel void k_decl_pass_metal(
                             sr->func_job_idx = 0xFFFFFFFFu;
                             sr->is_tentative = 0u;
                             if (at.weak != 0u) sr->is_weak = 1u;
-                            if (asm_len != 0u) {
+                            if (at.alias_len != 0u) {
+                                sr->is_alias = 1u;
+                                sr->asm_name_off = at.alias_off;
+                                sr->asm_name_len = at.alias_len;
+                            } else if (asm_len != 0u) {
                                 sr->asm_name_off = asm_off;
                                 sr->asm_name_len = asm_len;
                             }
@@ -3846,7 +3869,15 @@ kernel void k_decl_pass_metal(
                             sr->type_id = merged;
                         }
                         decl_sym_note_align(E, sr, merged, at.aligned);
-                        decl_sym_apply_asm_weak(sr, asm_off, asm_len, at.weak);
+                        if (at.alias_len != 0u) {
+                            sr->is_alias = 1u;
+                            sr->is_tentative = 0u;
+                            sr->asm_name_off = at.alias_off;
+                            sr->asm_name_len = at.alias_len;
+                            if (at.weak != 0u) sr->is_weak = 1u;
+                        } else {
+                            decl_sym_apply_asm_weak(sr, asm_off, asm_len, at.weak);
+                        }
                     }
                 } else {
                     // tentative definition (deferred to end of TU)
@@ -3871,7 +3902,15 @@ kernel void k_decl_pass_metal(
                             sr->func_job_idx = 0xFFFFFFFFu;
                         }
                         decl_sym_note_align(E, sr, merged, at.aligned);
-                        decl_sym_apply_asm_weak(sr, asm_off, asm_len, at.weak);
+                        if (at.alias_len != 0u) {
+                            sr->is_alias = 1u;
+                            sr->is_tentative = 0u;
+                            sr->asm_name_off = at.alias_off;
+                            sr->asm_name_len = at.alias_len;
+                            if (at.weak != 0u) sr->is_weak = 1u;
+                        } else {
+                            decl_sym_apply_asm_weak(sr, asm_off, asm_len, at.weak);
+                        }
                     }
                 }
             }

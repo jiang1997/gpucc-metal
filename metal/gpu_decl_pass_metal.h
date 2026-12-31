@@ -136,7 +136,8 @@ bool run_gpu_decl_pass_metal(
     MetalDeclOutput& out,
     double* out_gpu_ms = nullptr,
     double* out_wall_ms = nullptr,
-    std::string* out_error = nullptr);
+    std::string* out_error = nullptr,
+    uint32_t opts_flags = 0u);
 
 // Exports a TU's Phase 3B __const/__data/__bss/symbols/relocs into Phase 3A's
 // GpuArm64Builder. The caller must have called builder.begin_tu() before and

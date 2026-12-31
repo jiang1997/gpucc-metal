@@ -49,7 +49,8 @@ bool run_gpu_func_codegen_metal(
     MetalFuncCodegenOutput& out,
     double* out_gpu_ms,
     double* out_wall_ms,
-    std::string* out_error)
+    std::string* out_error,
+    uint32_t opts_flags)
 {
     auto t_wall0 = std::chrono::high_resolution_clock::now();
     if (out_gpu_ms) *out_gpu_ms = 0.0;
@@ -99,6 +100,7 @@ bool run_gpu_func_codegen_metal(
             s.params_start = fj.params_start;
             s.params_count = fj.params_count;
             s.is_variadic = fj.is_variadic ? 1u : 0u;
+            s.opts_flags = opts_flags;
 
             uint32_t body_bytes = 0u;
             if (fj.body_end < ts.total_tokens && fj.body_start <= fj.body_end &&

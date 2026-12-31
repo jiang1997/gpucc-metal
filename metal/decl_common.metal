@@ -150,7 +150,8 @@ struct SymRec {
     uchar is_synth_name;
     uchar is_tentative;
     ushort align;
-    uchar _pad[2];
+    uchar is_alias;
+    uchar _pad;
 };
 static_assert(sizeof(SymRec) == 56, "SymRec layout");
 
@@ -225,8 +226,9 @@ struct DeclTuSlice {
     uint rodata_max_align;
     uint data_max_align;
     uint bss_max_align;
+    uint opts_flags;
 };
-static_assert(sizeof(DeclTuSlice) == 148, "DeclTuSlice layout");
+static_assert(sizeof(DeclTuSlice) == 152, "DeclTuSlice layout");
 
 // ============================================================
 // FNV-1a 64-bit name hashing
@@ -1471,8 +1473,8 @@ inline uint tu_insert_tag(DeclTuSlice* sl, device SymRec* syms,
     rec.is_synth_name = 0u;
     rec.is_tentative = 0u;
     rec.align = 0u;
-    rec._pad[0] = 0u;
-    rec._pad[1] = 0u;
+    rec.is_alias = 0u;
+    rec._pad = 0u;
     (void)src;
     syms[idx] = rec;
     if (hash_cap != 0u) tag_hash_tu[h & mask] = (int)idx;

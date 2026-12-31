@@ -67,14 +67,29 @@ int main(int argc, char** argv) {
     std::string out_path;
     bool compile_only = false;
     bool emit_profile = false;
+    bool unsigned_char = false;
     std::vector<std::string> user_inc;
     std::vector<std::string> defines;
+    std::vector<std::string> force_includes;
     std::vector<std::string> link_args;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-c") { compile_only = true; continue; }
         if (a == "--profile") { emit_profile = true; continue; }
+        if (a == "-funsigned-char") { unsigned_char = true; continue; }
+        if (a == "-fsigned-char") { unsigned_char = false; continue; }
+        if (a == "-include") {
+            if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: -include requires an argument\n"); return 1; }
+            force_includes.push_back(argv[++i]); continue;
+        }
+        if (a == "-mno-sse" || a == "-mno-mmx" || a == "-mno-red-zone" ||
+            a == "-fno-strict-aliasing" || a == "-fwrapv" || a == "-fno-common" ||
+            a == "-fno-pie" || a == "-fPIC" || a == "-fpic" || a == "-pipe" ||
+            a == "-g" || a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" ||
+            a.rfind("-std=", 0) == 0 || a.rfind("-fno-", 0) == 0) {
+            continue;
+        }
         if (a == "-o") {
             if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: -o requires an argument\n"); return 1; }
             out_path = argv[++i]; continue;
@@ -105,10 +120,12 @@ int main(int argc, char** argv) {
 
     opts.input_files = inputs;
     opts.defines = defines;
+    opts.force_includes = force_includes;
     opts.link_args = link_args;
     opts.output_path = out_path;
     opts.compile_only = compile_only;
     opts.emit_profile = emit_profile;
+    opts.unsigned_char = unsigned_char;
     opts.include_dirs = user_inc;
     opts.include_dirs.push_back(std::string(METAL_SRC_DIR) + "/include_darwin");
     opts.include_dirs.push_back(std::string(GPUCC_REPO_DIR) + "/include");

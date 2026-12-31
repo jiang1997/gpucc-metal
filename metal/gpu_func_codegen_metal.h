@@ -67,7 +67,8 @@ bool run_gpu_func_codegen_metal(
     MetalFuncCodegenOutput& out,
     double* out_gpu_ms = nullptr,
     double* out_wall_ms = nullptr,
-    std::string* out_error = nullptr);
+    std::string* out_error = nullptr,
+    uint32_t opts_flags = 0u);
 
 // Runs k_cg_remap_ops_metal: rewrites CG_SYM_* tagged aux fields in
 // cgout.ops in-place on the GPU. Flat map buffers are supplied by the caller

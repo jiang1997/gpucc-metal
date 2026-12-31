@@ -1397,6 +1397,107 @@ int main(void) {
     if (g_fail == fails_before) printf("  Test 14: PASS (>64-field struct, fn-ptr cast/local, 200-case switch, offsetof union, signbit/INFINITY)\n");
 }
 
+static void run_test15_kernel_features() {
+    printf("\n=== Test 15: GNU C / Linux Kernel Extensions ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    // 15a: Unmodified upstream tests/kernel_features_test.c with -funsigned-char
+    std::string kf_src = std::string(GPUCC_REPO_DIR) + "/tests/kernel_features_test.c";
+    std::string kf_exe = dir + "/kernel_features_test";
+    CmdResult kf_comp = run_cmd(sh_quote(cli) + " -funsigned-char " + sh_quote(kf_src) +
+                                " -o " + sh_quote(kf_exe) + " 2>&1");
+    check(kf_comp.exit_code == 0, "t15a: kernel_features_test.c compile ok: " + kf_comp.output);
+    if (kf_comp.exit_code == 0) {
+        CmdResult rr = run_cmd(sh_quote(kf_exe) + " 2>&1");
+        check(rr.exit_code == 0, "t15a: kernel_features_test.c exit 0: " + rr.output);
+        check(rr.output.find("KERNEL FEATURES TEST: ALL PASSED") != std::string::npos,
+              "t15a: stdout ALL PASSED: " + rr.output);
+    }
+
+    // 15b: Statement expressions, typeof/container_of, __builtin_expect, local enum,
+    //      trailing __attribute__((aligned(16))), 64-bit overflow builtins, -include,
+    //      and default signed char (without -funsigned-char)
+    std::string hdr = dir + "/force_k.h";
+    std::string cpath = dir + "/t15_gnuc.c";
+    std::string exe = dir + "/t15_gnuc";
+    check(write_text(hdr, "#define FORCED_MAGIC 0x5A5Au\n"), "t15b: write force-include header");
+    const char* src = R"C(
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#define likely(x)   __builtin_expect(!!(x), 1)
+#define unlikely(x) __builtin_expect(!!(x), 0)
+#define container_of(ptr, type, member) ({ \
+    void *__mptr = (void *)(ptr); \
+    ((type *)(__mptr - offsetof(type, member))); })
+#define kmin(x, y) ({ typeof(x) _a = (x); typeof(y) _b = (y); _a < _b ? _a : _b; })
+
+struct Node { int tag; long payload; int marker; };
+
+static int add3(int a, int b, int c) { return a + b + c; }
+
+int main(void) {
+    // Default signed char without -funsigned-char
+    char sc = (char)200;
+    if ((int)sc != -56) return 1;
+
+    // -include force-include macro
+    if (FORCED_MAGIC != 0x5A5Au) return 2;
+
+    // Nested statement expressions inside call args (stmt_expr_depth temp safety)
+    int r = add3(({ int t = 10; t + 1; }),
+                 ({ int u = 20; u + ({ int v = 2; v * 3; }); }),
+                 kmin(100, 30));
+    if (r != (11 + 26 + 30)) return 3;
+
+    // typeof + container_of
+    struct Node nd = { 42, 123456789L, 99 };
+    struct Node *back = container_of(&nd.payload, struct Node, payload);
+    if (back != &nd || back->tag != 42 || back->marker != 99) return 4;
+
+    // __builtin_expect with comma-sensitive expression
+    int cnt = 0;
+    for (int i = 0; i < 10; i++) {
+        if (likely(i < 8)) cnt += 2;
+        if (unlikely(i == 9)) cnt += 100;
+    }
+    if (cnt != 116) return 5;
+
+    // Function-local enum + trailing __attribute__((aligned(16)))
+    enum { LOC_N = 64 };
+    unsigned char buf[LOC_N] __attribute__((aligned(16)));
+    if (sizeof(buf) != 64 || (((uintptr_t)buf) & 15u) != 0u) return 6;
+    __builtin_prefetch(buf, 0, 1);
+
+    // 64-bit signed & unsigned overflow builtins
+    uint64_t u64 = 0;
+    if (!__builtin_add_overflow(0xFFFFFFFFFFFFFFFFULL, 1ULL, &u64) || u64 != 0ULL) return 7;
+    if (!__builtin_sub_overflow(0ULL, 1ULL, &u64)) return 8;
+    int64_t s64 = 0;
+    if (!__builtin_mul_overflow(0x4000000000000000LL, 4LL, &s64)) return 9;
+    if (__builtin_mul_overflow(1000000LL, 2000000LL, &s64) || s64 != 2000000000000LL) return 10;
+
+    printf("T15 PASS\n");
+    return 0;
+}
+)C";
+    check(write_text(cpath, src), "t15b: write GNU C regression source");
+    CmdResult comp = run_cmd(sh_quote(cli) + " -include " + sh_quote(hdr) + " " +
+                             sh_quote(cpath) + " -o " + sh_quote(exe) + " 2>&1");
+    check(comp.exit_code == 0, "t15b: gpucc-metal compile ok: " + comp.output);
+    if (comp.exit_code == 0) {
+        CmdResult rr = run_cmd(sh_quote(exe) + " 2>&1");
+        check(rr.exit_code == 0, "t15b: native run exit 0: " + rr.output);
+        check(rr.output.find("T15 PASS") != std::string::npos, "t15b: stdout T15 PASS");
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 15: PASS (kernel_features_test.c + GNU stmt-expr/typeof/container_of/__builtin_expect/local-enum/aligned/overflow/-include)\n");
+    }
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -1427,6 +1528,7 @@ int main(int argc, char** argv) {
     run_test12_lua_regressions();
     run_test13_realworld_regressions();
     run_test14_sqlite3_regressions();
+    run_test15_kernel_features();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

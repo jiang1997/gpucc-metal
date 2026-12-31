@@ -19,7 +19,8 @@ constant uint CG_HELPER_MEMCPY  = 0u;
 constant uint CG_HELPER_MEMSET  = 1u;
 constant uint CG_HELPER_MEMMOVE = 2u;
 constant uint CG_HELPER_MEMCMP  = 3u;
-constant uint CG_HELPER_COUNT   = 4u;
+constant uint CG_HELPER_STRLEN  = 4u;
+constant uint CG_HELPER_COUNT   = 5u;
 
 constant uint CG_LOCAL_TAG        = 0x80000000u;
 constant uint CG_LOCAL_INDEX_MASK = 0x7FFFFFFFu;
@@ -82,8 +83,9 @@ struct CgJobSlice {
     uint error_tok;
     uint overflow_flags;
     uint has_vla;
+    uint opts_flags;
 };
-static_assert(sizeof(CgJobSlice) == 168, "CgJobSlice layout mismatch");
+static_assert(sizeof(CgJobSlice) == 172, "CgJobSlice layout mismatch");
 
 struct CgLocalRoSym {
     uint ro_off;

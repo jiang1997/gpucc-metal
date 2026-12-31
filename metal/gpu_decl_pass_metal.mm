@@ -60,7 +60,8 @@ bool run_gpu_decl_pass_metal(
     MetalDeclOutput& out,
     double* out_gpu_ms,
     double* out_wall_ms,
-    std::string* out_error)
+    std::string* out_error,
+    uint32_t opts_flags)
 {
     auto t_wall0 = std::chrono::high_resolution_clock::now();
     if (out_gpu_ms) *out_gpu_ms = 0.0;
@@ -135,6 +136,7 @@ bool run_gpu_decl_pass_metal(
         s.drel_base = (uint32_t)drel_total;     s.drel_cap = drel_cap;
         s.job_base = (uint32_t)job_total;       s.job_cap = job_cap;
         s.hash_base = (uint32_t)hash_total;     s.hash_cap = hash_cap;
+        s.opts_flags = opts_flags;
 
         type_total += type_cap;
         field_total += field_cap;
@@ -348,7 +350,7 @@ std::vector<uint32_t> export_decl_tu_to_arm64_builder(
         const SymRec& s = syms[i];
         if (s.kind == SYM_TYPEDEF || s.kind == SYM_ENUMVAL || s.kind == SYM_TAG) continue;
         std::string name;
-        if (s.asm_name_len != 0u) {
+        if (s.asm_name_len != 0u && s.is_alias == 0u) {
             name.assign(ts.d_src + s.asm_name_off, (size_t)s.asm_name_len);
         } else if (s.is_synth_name != 0u) {
             const uint8_t* p = out.tu_synth(tu) + s.name_off;
@@ -365,7 +367,7 @@ std::vector<uint32_t> export_decl_tu_to_arm64_builder(
         } else {
             link = OBJ_LINK_LOCAL;
         }
-        bool underscore = (s.asm_name_len == 0u && s.is_synth_name == 0u);
+        bool underscore = ((s.asm_name_len == 0u || s.is_alias != 0u) && s.is_synth_name == 0u);
         uint32_t value = 0u;
         if (sec != OBJ_SEC_TEXT && sec != OBJ_SEC_UNDEF) value = (uint32_t)s.val;
         uint32_t bs = builder.add_sym(name.c_str(), sec, link, underscore, value);

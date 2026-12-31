@@ -15,9 +15,11 @@ struct GpuccCompileOptions {
     std::vector<std::string> input_files;
     std::vector<std::string> include_dirs;
     std::vector<std::string> defines;
+    std::vector<std::string> force_includes;
     std::string output_path;
     bool compile_only = false;
     bool emit_profile = false;
+    bool unsigned_char = false;
     std::vector<std::string> link_args;
 };
 

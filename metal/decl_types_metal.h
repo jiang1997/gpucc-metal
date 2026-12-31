@@ -162,7 +162,8 @@ struct SymRec {
     uint8_t  is_synth_name;  // offset 50
     uint8_t  is_tentative;   // offset 51
     uint16_t align;          // offset 52 (effective object alignment)
-    uint8_t  _pad[2];        // offset 54
+    uint8_t  is_alias;       // offset 54 (1 => __attribute__((alias(...))) target in asm_name)
+    uint8_t  _pad;           // offset 55
 };
 static_assert(sizeof(SymRec) == 56, "SymRec layout mismatch");
 static_assert(offsetof(SymRec, next_hash) == 28, "SymRec next_hash offset");
@@ -249,8 +250,9 @@ struct DeclTuSlice {
     uint32_t rodata_max_align;            // 136
     uint32_t data_max_align;              // 140
     uint32_t bss_max_align;               // 144
+    uint32_t opts_flags;                  // 148 (bit0 = -funsigned-char)
 };
-static_assert(sizeof(DeclTuSlice) == 148, "DeclTuSlice layout mismatch");
+static_assert(sizeof(DeclTuSlice) == 152, "DeclTuSlice layout mismatch");
 
 // Per-TU device scratch stride (bytes). Internal layout lives in
 // gpu_decl_pass.metal and is checked by static_assert there.

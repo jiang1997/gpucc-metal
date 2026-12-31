@@ -27,7 +27,8 @@ enum CgHelperId : uint32_t {
     CG_HELPER_MEMSET = 1,
     CG_HELPER_MEMMOVE = 2,
     CG_HELPER_MEMCMP = 3,
-    CG_HELPER_COUNT = 4
+    CG_HELPER_STRLEN = 4,
+    CG_HELPER_COUNT = 5
 };
 
 // Local type / field / param arena tags (job-local extensions to the
@@ -105,8 +106,9 @@ struct CgJobSlice {
     uint32_t error_tok;       // 156
     uint32_t overflow_flags;  // 160
     uint32_t has_vla;         // 164
+    uint32_t opts_flags;      // 168 (bit0 = -funsigned-char)
 };
-static_assert(sizeof(CgJobSlice) == 168, "CgJobSlice layout mismatch");
+static_assert(sizeof(CgJobSlice) == 172, "CgJobSlice layout mismatch");
 
 // Local string / __func__ symbol emitted into TU's __const.
 struct CgLocalRoSym {

@@ -113,7 +113,9 @@ bool gpucc_compile_metal(
     std::vector<int32_t> roots;
     try {
         HostVfsBuilder vb;
-        roots = vb.build_and_upload(abs_tus, abs_incs, std::string(), opts.defines, vfs, {}, true);
+        std::vector<std::string> abs_fi;
+        for (const auto& f : opts.force_includes) abs_fi.push_back(gpucc_input_abs(f));
+        roots = vb.build_and_upload(abs_tus, abs_incs, std::string(), opts.defines, vfs, abs_fi, true);
     } catch (...) {
         return fail("gpucc: VFS build failed");
     }
@@ -152,16 +154,17 @@ bool gpucc_compile_metal(
         prof.num_tokens = ts.total_tokens;
 
         // ---------------- Stage 3: GPU Decl Pass (3B) ----------------
+        uint32_t opts_flags = opts.unsigned_char ? 1u : 0u;
         std::string err;
         if (!run_gpu_decl_pass_metal(ts, d_tus, num_tus, decl,
-                                     &prof.decl_gpu_ms, &prof.decl_wall_ms, &err)) {
+                                     &prof.decl_gpu_ms, &prof.decl_wall_ms, &err, opts_flags)) {
             return fail("gpucc: " + err);
         }
         prof.num_funcs = decl.total_func_jobs;
 
         // ---------------- Stage 4: GPU Function Codegen (3C) ----------------
         if (!run_gpu_func_codegen_metal(ts, decl, cgout,
-                                        &prof.codegen_gpu_ms, &prof.codegen_wall_ms, &err)) {
+                                        &prof.codegen_gpu_ms, &prof.codegen_wall_ms, &err, opts_flags)) {
             return fail("gpucc: " + err);
         }
         for (uint32_t i = 0; i < cgout.num_jobs; i++) {
@@ -236,7 +239,7 @@ bool gpucc_compile_metal(
             uint32_t tu_sym_start_before = builder.tu_sym_start;
             uint32_t helper_ids[CG_HELPER_COUNT];
             for (uint32_t h = 0; h < CG_HELPER_COUNT; h++) helper_ids[h] = UINT32_MAX;
-            const char* helper_names[CG_HELPER_COUNT] = { "memcpy", "memset", "memmove", "memcmp" };
+            const char* helper_names[CG_HELPER_COUNT] = { "memcpy", "memset", "memmove", "memcmp", "strlen" };
             uint32_t tu_helper_map_off = (uint32_t)helper_map_flat.size();
             for (uint32_t h = 0; h < CG_HELPER_COUNT; h++) helper_map_flat.push_back(UINT32_MAX);
 
@@ -426,6 +429,34 @@ bool gpucc_compile_metal(
             }
             for (uint32_t h = 0; h < CG_HELPER_COUNT; h++) {
                 helper_map_flat[tu_helper_map_off + h] = helper_ids[h];
+            }
+            // Resolve __attribute__((alias("target"))) symbols in this TU
+            {
+                const SymRec* tsyms = decl.tu_syms(tu);
+                for (uint32_t si = 0; si < dsl.num_syms; si++) {
+                    const SymRec& s = tsyms[si];
+                    if (s.is_alias == 0u || s.asm_name_len == 0u || map[si] == UINT32_MAX) continue;
+                    std::string target_name(ts.d_src + s.asm_name_off, (size_t)s.asm_name_len);
+                    uint32_t target_bs = UINT32_MAX;
+                    for (uint32_t ti = 0; ti < dsl.num_syms; ti++) {
+                        if (ti == si || map[ti] == UINT32_MAX) continue;
+                        const SymRec& ts_rec = tsyms[ti];
+                        if (ts_rec.kind == SYM_TYPEDEF || ts_rec.kind == SYM_ENUMVAL || ts_rec.kind == SYM_TAG) continue;
+                        if (ts_rec.is_synth_name == 0u && ts_rec.name_len == target_name.size() &&
+                            memcmp(ts.d_src + ts_rec.name_off, target_name.data(), target_name.size()) == 0) {
+                            target_bs = map[ti];
+                            break;
+                        }
+                    }
+                    if (target_bs != UINT32_MAX) {
+                        ObjSymInput& dst = builder.in.syms[map[si]];
+                        const ObjSymInput& src = builder.in.syms[target_bs];
+                        dst.section = src.section;
+                        dst.func_idx = src.func_idx;
+                        dst.value = src.value;
+                        dst.linkage = (s.linkage == LINK_STATIC) ? OBJ_LINK_LOCAL : OBJ_LINK_GLOBAL;
+                    }
+                }
             }
             builder.set_section_aligns(const_al, data_al, bss_al);
             builder.end_tu(cur_bss);

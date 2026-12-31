@@ -37,10 +37,11 @@ targets. `make -C metal clean` removes `metal/build/`.
 ```
 
 The compiler accepts `-c` (emit object(s) only), `-o <out>`, `-I <dir>` /
-`-Idir`, `-D <macro>[=<val>]` / `-D<macro>`, link flags (`-l*`, `-L*`, `-W*`),
-and multiple input files in one GPU batch. Without `-c`, it emits temporary
-objects and links them with `/usr/bin/clang -arch arm64`; `--profile` prints
-per-stage timings to stderr. C99 torture output:
+`-Idir`, `-D <macro>[=<val>]` / `-D<macro>`, `-include <file>` (force-include),
+`-funsigned-char`, link flags (`-l*`, `-L*`, `-W*`), and multiple input files
+in one GPU batch. Without `-c`, it emits temporary objects and links them with
+`/usr/bin/clang -arch arm64`; `--profile` prints per-stage timings to stderr.
+C99 torture output:
 
 ```
 C99 TORTURE SUITE: 39 PASSED, 0 FAILED
@@ -163,4 +164,6 @@ suites or byte-for-byte Clang output diffs:
 | `mity/md4c` 0.5.2 (lib + `md2html`) | 5 | 100,736 | 175 | 188,166 | 958 KB | **804/804** official CommonMark 0.31 + GFM + regression spec tests + exact HTML diff |
 | `nothings/stb` (`stb_image` + `write`) | 1 | 68,536 | 265 | 190,239 | 833 KB | Lossless PNG/BMP/TGA roundtrip + JPEG q95 decode/encode (MAD=2.98) |
 | **`sqlite/sqlite` 3.55.0** (276K-line amalgamation) | 1 | 654,741 | 2,618 | 1,640,437 | 6.8 MB | In-memory + persistent disk DB (B-tree indexes, txn/rollback/savepoint, JOINs, recursive CTE, window fns, JSON1, triggers, `PRAGMA integrity_check = ok`, verified by macOS `/usr/bin/sqlite3` & exact Clang diff; 5.57 s warm GPU wall, 828 ms codegen, 34.3 ms lowering, 142.7 ms Mach-O emit) |
+| **`tests/kernel_features_test.c`** (GNU C / kernel suite) | 1 | 1,948 | 6 | 1,551 | 9.5 KB | `KERNEL FEATURES TEST: ALL PASSED` (`-funsigned-char`, `__attribute__((alias))`, `__builtin_constant_p` dead-branch elim, `_Generic`, `__auto_type`, `__builtin_choose_expr`, `__builtin_types_compatible_p`, `__builtin_ffs*`, `__builtin_*_overflow`, `__builtin_strlen`, range designators) |
+| **Linux v6.12 `lib/` (11 unmodified kernel modules)** | 12 | 51,170 | 317 | 105,215 | 474 KB | `rbtree.c`, `sort.c`, `bsearch.c`, `list_sort.c`, `crc8.c`, `crc16.c`, `crc-ccitt.c`, `crypto/sha256.c`, `crypto/chacha.c`, `crypto/libchacha.c`, `siphash.c` — single GPU batch (~415 ms warm wall), NIST SHA-256/224, RFC 8439 ChaCha20, SipHash-2-4, RB-tree & stable `list_sort` 100% byte-for-byte identical to Apple Clang |
 
