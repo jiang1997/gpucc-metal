@@ -1,0 +1,904 @@
+#include "common_metal.h"
+#include "vfs_metal.h"
+#include "gpu_compiler_metal.h"
+#include "gpu_arm64_macho_metal.h"
+#include "gpu_decl_pass_metal.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
+
+#ifndef METAL_SRC_DIR
+#define METAL_SRC_DIR "."
+#endif
+#ifndef GPUCC_REPO_DIR
+#define GPUCC_REPO_DIR ".."
+#endif
+
+static int g_fail = 0;
+static int g_pass = 0;
+
+static void check(bool cond, const std::string& msg) {
+    if (cond) { g_pass++; }
+    else { g_fail++; printf("FAIL: %s\n", msg.c_str()); }
+}
+
+struct CmdResult {
+    int exit_code = -1;
+    std::string output;
+};
+
+static CmdResult run_cmd(const std::string& cmd) {
+    CmdResult r;
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) return r;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), p)) > 0) r.output.append(buf, n);
+    int st = pclose(p);
+    r.exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return r;
+}
+
+static bool write_text(const std::string& path, const std::string& content) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    size_t wr = fwrite(content.data(), 1, content.size(), f);
+    fclose(f);
+    return wr == content.size();
+}
+
+static std::string sh_quote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+static std::string make_work_dir() {
+    const char* tmp = getenv("TMPDIR");
+    std::string base = tmp && *tmp ? tmp : "/tmp";
+    std::string tmpl = base + "/gpucc_p3c_XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char* d = mkdtemp(buf.data());
+    if (!d) return "/tmp/gpucc_p3c_fallback";
+    return std::string(d);
+}
+
+static std::vector<std::string> default_inc_dirs() {
+    return { std::string(METAL_SRC_DIR) + "/include_darwin",
+             std::string(GPUCC_REPO_DIR) + "/include" };
+}
+
+// Compiles C source with gpucc_compile_metal, links with clang, runs natively.
+static CmdResult compile_link_run(const std::string& cpath, const std::string& out_exe,
+                                  bool* out_compile_ok, GpuccProfile* out_prof = nullptr,
+                                  std::string* out_err = nullptr)
+{
+    GpuccCompileOptions opts;
+    opts.input_files = { cpath };
+    opts.include_dirs = default_inc_dirs();
+    opts.compile_only = true;
+    MetalMachoOutput mo;
+    GpuccProfile prof;
+    std::string err;
+    bool ok = gpucc_compile_metal(opts, mo, &prof, &err);
+    if (out_compile_ok) *out_compile_ok = ok;
+    if (out_prof) *out_prof = prof;
+    if (out_err) *out_err = err;
+    CmdResult r;
+    if (!ok) { r.exit_code = -1; r.output = err; return r; }
+    std::string obj = out_exe + ".o";
+    if (!write_macho_file(mo, 0, obj)) { r.exit_code = -2; r.output = "write_macho_file failed"; return r; }
+    CmdResult link = run_cmd("/usr/bin/clang -arch arm64 " + sh_quote(obj) + " -o " + sh_quote(out_exe) + " 2>&1");
+    if (link.exit_code != 0) { r.exit_code = link.exit_code; r.output = "link: " + link.output; return r; }
+    r = run_cmd(sh_quote(out_exe) + " 2>&1");
+    return r;
+}
+
+// ============================================================
+// Test 1: hello.c via gpucc-metal CLI
+// ============================================================
+static void run_test1_cli() {
+    printf("\n=== Test 1: hello.c via gpucc-metal CLI ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string src = wd + "/hello.c";
+    std::string csrc =
+        "#include <stdio.h>\n"
+        "int main(void) {\n"
+        "    int a = 6, b = 7;\n"
+        "    printf(\"hello from gpucc-metal: %d + %d = %d\\n\", a, b, a * b + a);\n"
+        "    return 0;\n"
+        "}\n";
+    check(write_text(src, csrc), "t1: write hello.c");
+    std::string exe = wd + "/hello";
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+    CmdResult comp = run_cmd(sh_quote(cli) + " -o " + sh_quote(exe) + " " + sh_quote(src) + " 2>&1");
+    check(comp.exit_code == 0, "t1: gpucc-metal CLI exit 0: " + comp.output);
+    if (comp.exit_code == 0) {
+        CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+        check(run.exit_code == 0, "t1: native exit 0");
+        std::string expect = "hello from gpucc-metal: 6 + 7 = 48\n";
+        check(run.output == expect, "t1: exact stdout (got '" + run.output + "')");
+    }
+    if (g_fail == fails_before) printf("  Test 1: PASS\n");
+}
+
+// ============================================================
+// Test 2: tests/c99_torture.c unmodified end-to-end
+// ============================================================
+static void run_test2_torture() {
+    printf("\n=== Test 2: tests/c99_torture.c (unmodified) native M4 run ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string src = std::string(GPUCC_REPO_DIR) + "/tests/c99_torture.c";
+    std::string exe = wd + "/c99_torture";
+    bool ok = false;
+    GpuccProfile prof;
+    std::string err;
+    CmdResult run = compile_link_run(src, exe, &ok, &prof, &err);
+    check(ok, "t2: gpucc_compile_metal ok: " + err);
+    if (ok) {
+        check(run.exit_code == 0, "t2: torture native exit 0: " + run.output);
+        check(run.output.find("C99 TORTURE SUITE:") != std::string::npos, "t2: summary present");
+        check(run.output.find("0 FAILED") != std::string::npos, "t2: 0 FAILED present");
+        check(prof.num_tus == 1 && prof.num_funcs == 17, "t2: 17 function jobs");
+        check(prof.total_ir_ops > 1000 && prof.total_code_words > 1000, "t2: codegen counts");
+        check(prof.total_obj_bytes > 0, "t2: object bytes");
+    }
+    if (g_fail == fails_before) printf("  Test 2: PASS\n");
+}
+
+// ============================================================
+// Test 3: Multi-TU native C project (3 TUs in one GPU batch)
+// ============================================================
+static void run_test3_multitu() {
+    printf("\n=== Test 3: Multi-TU native project (3 TUs, one GPU batch) ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string f_a = wd + "/tu_a.c";
+    std::string f_b = wd + "/tu_b.c";
+    std::string f_c = wd + "/tu_c.c";
+
+    std::string src_a =
+        "#include <stdio.h>\n"
+        "struct Vec2 { int x; int y; };\n"
+        "int shared_global = 7;\n"
+        "extern int tu_b_apply(int v);\n"
+        "extern struct Vec2 tu_c_make_vec(int x, int y);\n"
+        "typedef int (*op_fn)(int, int);\n"
+        "extern op_fn g_op_ptr;\n"
+        "static int helper(int x) { return x + 1; }\n"
+        "int tu_a_entry(void) {\n"
+        "    struct Vec2 v = tu_c_make_vec(3, 4);\n"
+        "    int fp = g_op_ptr(5, 6);\n"
+        "    return helper(shared_global) + tu_b_apply(10) + v.x * v.y + fp;\n"
+        "}\n";
+    std::string src_b =
+        "#include <stdio.h>\n"
+        "extern int shared_global;\n"
+        "static int helper(int x) { return x * 2; }\n"
+        "static int mul_op(int a, int b) { return a * b; }\n"
+        "int (*g_op_ptr)(int, int) = mul_op;\n"
+        "int tu_b_apply(int v) {\n"
+        "    static int calls = 100;\n"
+        "    calls += 1;\n"
+        "    return helper(v) + shared_global + calls;\n"
+        "}\n";
+    std::string src_c =
+        "#include <stdio.h>\n"
+        "struct Vec2 { int x; int y; };\n"
+        "extern int shared_global;\n"
+        "extern int tu_a_entry(void);\n"
+        "static struct Vec2 helper_vec(int x, int y) { struct Vec2 v = { .y = y, .x = x }; return v; }\n"
+        "struct Vec2 tu_c_make_vec(int x, int y) { return helper_vec(x, y); }\n"
+        "int main(void) {\n"
+        "    int r = tu_a_entry();\n"
+        "    printf(\"MULTITU %d\\n\", r);\n"
+        "    return r == 178 ? 0 : 1;\n"
+        "}\n";
+    check(write_text(f_a, src_a) && write_text(f_b, src_b) && write_text(f_c, src_c),
+          "t3: write 3 TU sources");
+
+    GpuccCompileOptions opts;
+    opts.input_files = { f_a, f_b, f_c };
+    opts.include_dirs = default_inc_dirs();
+    opts.compile_only = true;
+    MetalMachoOutput mo;
+    GpuccProfile prof;
+    std::string err;
+    bool ok = gpucc_compile_metal(opts, mo, &prof, &err);
+    check(ok, "t3: one-batch compile ok: " + err);
+    check(prof.num_tus == 3 && mo.num_tus == 3, "t3: 3 TUs emitted");
+    if (!ok) return;
+
+    std::string o_a = wd + "/tu_a.o";
+    std::string o_b = wd + "/tu_b.o";
+    std::string o_c = wd + "/tu_c.o";
+    check(write_macho_file(mo, 0, o_a), "t3: write tu_a.o");
+    check(write_macho_file(mo, 1, o_b), "t3: write tu_b.o");
+    check(write_macho_file(mo, 2, o_c), "t3: write tu_c.o");
+    std::string exe = wd + "/multitu";
+    CmdResult link = run_cmd("/usr/bin/clang -arch arm64 " + sh_quote(o_a) + " " +
+                             sh_quote(o_b) + " " + sh_quote(o_c) + " -o " +
+                             sh_quote(exe) + " 2>&1");
+    check(link.exit_code == 0, "t3: clang link: " + link.output);
+    if (link.exit_code == 0) {
+        CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+        check(run.exit_code == 0, "t3: native exit 0: " + run.output);
+        check(run.output == "MULTITU 178\n", "t3: exact output (got '" + run.output + "')");
+    }
+    if (g_fail == fails_before) printf("  Test 3: PASS (tu A/B/C linked natively)\n");
+}
+
+// ============================================================
+// Test 4: C99 edge-case execution suite + negative errors
+// ============================================================
+static const char* kEdgeSrc = R"C(
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+
+struct F1 { float a; };
+struct F2 { float a, b; };
+struct F3 { float a, b, c; };
+struct F4 { float a, b, c, d; };
+struct D1 { double a; };
+struct D2 { double a, b; };
+struct D3 { double a, b, c; };
+struct D4 { double a, b, c, d; };
+struct Big { long a, b, c, d; };
+struct Anon { int x; struct { int y; int z; }; union { int u; float f; }; };
+struct BF { unsigned int a : 3; int b : 5; int c; };
+struct Nest { int x; struct { int y; int z; } in; };
+
+static struct F1 add_f1(struct F1 p, struct F1 q) { struct F1 r = {p.a + q.a}; return r; }
+static struct F2 add_f2(struct F2 p, struct F2 q) { struct F2 r = {p.a + q.a, p.b + q.b}; return r; }
+static struct F3 add_f3(struct F3 p, struct F3 q) { struct F3 r = {p.a + q.a, p.b + q.b, p.c + q.c}; return r; }
+static struct F4 add_f4(struct F4 p, struct F4 q) { struct F4 r = {p.a + q.a, p.b + q.b, p.c + q.c, p.d + q.d}; return r; }
+static struct D1 add_d1(struct D1 p, struct D1 q) { struct D1 r = {p.a + q.a}; return r; }
+static struct D2 add_d2(struct D2 p, struct D2 q) { struct D2 r = {p.a + q.a, p.b + q.b}; return r; }
+static struct D3 add_d3(struct D3 p, struct D3 q) { struct D3 r = {p.a + q.a, p.b + q.b, p.c + q.c}; return r; }
+static struct D4 add_d4(struct D4 p, struct D4 q) { struct D4 r = {p.a + q.a, p.b + q.b, p.c + q.c, p.d + q.d}; return r; }
+static struct Big mk_big(long b) { struct Big r = {b, b + 1, b + 2, b + 3}; return r; }
+static void mutate_big(struct Big b) { b.a = 999; b.b = 888; b.c = 777; b.d = 666; }
+static long sum_big(struct Big b) { mutate_big(b); return b.a + b.b + b.c + b.d; }
+static int g(int a, int b) { return a * 10 + b; }
+static int h(int a, int b) { return a * 100 + b; }
+static int nest(int a, int b, int c, int d) { return g(a, b) + h(c, d); }
+static int sum_va2(int n, ...) {
+    va_list ap; va_start(ap, n);
+    va_list cp; va_copy(cp, ap);
+    int s = 0;
+    for (int i = 0; i < n; i++) s += va_arg(cp, int);
+    va_end(cp); va_end(ap);
+    return s;
+}
+static int loops(void) {
+    int i = 0, s = 0;
+    do {
+        i++;
+        if (i == 2) continue;
+        if (i == 6) break;
+        s += i;
+    } while (i < 10);
+    return s;
+}
+static int sw(int x) {
+    int r = 0;
+    switch (x) {
+        case 1: r += 10;
+        case 2: r += 20; break;
+        case 3: r = 99; break;
+        default: r = -1;
+    }
+    return r;
+}
+static int back_goto(int n) {
+    int s = 0, i = 0;
+again:
+    if (i >= n) return s;
+    s += i;
+    i++;
+    goto again;
+}
+int main(void) {
+    int fails = 0;
+    struct F1 f1 = add_f1((struct F1){1.25f}, (struct F1){2.5f});
+    struct F2 f2 = add_f2((struct F2){1,2}, (struct F2){3,4});
+    struct F3 f3 = add_f3((struct F3){1,2,3}, (struct F3){4,5,6});
+    struct F4 f4 = add_f4((struct F4){1,2,3,4}, (struct F4){5,6,7,8});
+    if (!(f1.a == 3.75f && f2.a == 4 && f2.b == 6 &&
+          f3.a == 5 && f3.b == 7 && f3.c == 9 &&
+          f4.a == 6 && f4.b == 8 && f4.c == 10 && f4.d == 12)) fails++;
+    struct D1 d1 = add_d1((struct D1){1.5}, (struct D1){2.25});
+    struct D2 d2 = add_d2((struct D2){1,2}, (struct D2){3,4});
+    struct D3 d3 = add_d3((struct D3){1,2,3}, (struct D3){4,5,6});
+    struct D4 d4 = add_d4((struct D4){1,2,3,4}, (struct D4){5,6,7,8});
+    if (!(d1.a == 3.75 && d2.a == 4 && d2.b == 6 &&
+          d3.a == 5 && d3.b == 7 && d3.c == 9 &&
+          d4.a == 6 && d4.b == 8 && d4.c == 10 && d4.d == 12)) fails++;
+    struct Big b = mk_big(10);
+    long sb = sum_big(b);
+    if (sb != 46 || b.a != 10 || b.b != 11 || b.c != 12 || b.d != 13) fails++;
+    if (nest(1, 2, 3, 4) != 12 + 304) fails++;
+    if (sum_va2(5, 10, 20, 30, 40, 50) != 150) fails++;
+    if (__builtin_bswap16(0x1234u) != 0x3412u) fails++;
+    if (__builtin_bswap32(0x12345678u) != 0x78563412u) fails++;
+    if (__builtin_bswap64(0x123456789ABCDEF0ULL) != 0xF0DEBC9A78563412ULL) fails++;
+    if (__builtin_clz(1u) != 31 || __builtin_clz(0x80000000u) != 0) fails++;
+    if (__builtin_clzll(1ULL) != 63) fails++;
+    if (__builtin_ctz(8u) != 3 || __builtin_ctzll(1ULL << 40) != 40) fails++;
+    if (__builtin_popcount(0xF0F0F0F0u) != 16) fails++;
+    if (__builtin_popcountll(0xFFFFFFFFFFFFFFFFULL) != 64) fails++;
+    uint32_t u = 0xFFFFFFFEu; u += 5u;
+    if (u != 3u) fails++;
+    uint8_t ub = 250; ub += 10;
+    if (ub != 4) fails++;
+    int8_t sb8 = 120; sb8 += 10;
+    if (sb8 != -126) fails++;
+    signed char sc = -5; unsigned char uc2 = 250;
+    if ((sc + uc2) != 245) fails++;
+    if ((unsigned)((sc + uc2) & 0xFF) != 245u) fails++;
+    if (loops() != 13) fails++;
+    if (sw(1) != 30 || sw(2) != 20 || sw(3) != 99 || sw(9) != -1) fails++;
+    if (back_goto(5) != 10) fails++;
+    struct Anon an = { .x = 1, .y = 2, .z = 3, .u = 0x3F800000 };
+    an.z = 9;
+    an.y += 4;
+    if (an.x != 1 || an.y != 6 || an.z != 9 || an.f != 1.0f) fails++;
+    int (*fp)(int, int) = h;
+    if (fp(2, 3) != 203) fails++;
+    int scnt = 0;
+    int r = (0 && (++scnt));
+    int r2 = (1 || (++scnt));
+    if (r != 0 || r2 != 1 || scnt != 0) fails++;
+    int t = (1 ? 42 : (++scnt));
+    if (t != 42 || scnt != 0) fails++;
+    struct BF bf = {0};
+    bf.a = 7; bf.a++;
+    if (bf.a != 0) fails++;
+    bf.b = -1; bf.b--;
+    if (bf.b != -2) fails++;
+    bf.b += 4;
+    if (bf.b != 2) fails++;
+    bf.c = 5; bf.c <<= 3;
+    if (bf.c != 40) fails++;
+    struct Nest nn = { .x = 1, .in.y = 2, .in.z = 3 };
+    nn.in.z = 9;
+    if (nn.x != 1 || nn.in.y != 2 || nn.in.z != 9) fails++;
+    struct Nest nn2 = nn;
+    nn2.in.y = 7;
+    if (nn.in.y != 2 || nn2.in.y != 7) fails++;
+    int shadow = 1;
+    { int shadow = 2; if (shadow != 2) fails++; }
+    if (shadow != 1) fails++;
+    int fs = 0;
+    for (int i = 0; i < 5; i++) { if (i == 2) continue; fs += i; }
+    if (fs != 8) fails++;
+    const char *cc = "ab" "cd";
+    if (cc[0] != 'a' || cc[3] != 'd' || cc[4] != 0) fails++;
+    printf("EDGE fails=%d\n", fails);
+    return fails ? 1 : 0;
+}
+)C";
+
+static void run_test4_edges() {
+    printf("\n=== Test 4: C99 Edge-Case Execution Suite + negative error handling ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string src = wd + "/edge.c";
+    std::string exe = wd + "/edge";
+    check(write_text(src, kEdgeSrc), "t4: write edge.c");
+    bool ok = false;
+    std::string err;
+    CmdResult run = compile_link_run(src, exe, &ok, nullptr, &err);
+    check(ok, "t4: compile ok: " + err);
+    if (ok) {
+        check(run.exit_code == 0, "t4: native exit 0: " + run.output);
+        check(run.output == "EDGE fails=0\n", "t4: output (got '" + run.output + "')");
+    }
+
+    // Negative test: syntax error inside a function must fail cleanly.
+    std::string bad = wd + "/bad.c";
+    std::string badsrc =
+        "int main(void) {\n"
+        "    int a = 1;\n"
+        "    a = ;\n"
+        "    return a;\n"
+        "}\n";
+    check(write_text(bad, badsrc), "t4: write bad.c");
+    GpuccCompileOptions bopts;
+    bopts.input_files = { bad };
+    bopts.include_dirs = default_inc_dirs();
+    bopts.compile_only = true;
+    MetalMachoOutput bmo;
+    GpuccProfile bprof;
+    std::string berr;
+    bool bok = gpucc_compile_metal(bopts, bmo, &bprof, &berr);
+    check(!bok, "t4: syntax error returns false");
+    check(!berr.empty(), "t4: syntax error sets error message");
+    if (g_fail == fails_before) printf("  Test 4: PASS (HFA 1..4, >16B isolation, nested calls, va_copy, builtins, control flow, clean error)\n");
+}
+
+// ============================================================
+// Test 6: Cross-compiler ABI interop (gpucc-metal -c <-> clang -arch arm64 -c)
+// ============================================================
+static const char* kInteropHeader = R"C(
+#ifndef INTEROP_H
+#define INTEROP_H
+struct Hfa4f { float a, b, c, d; };
+struct S3 { char a, b, c; };
+struct S12 { int a, b, c; };
+struct S24 { long a, b, c; };
+
+int g_narrow(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,
+             char c, short s, char d, int e);
+int c_narrow(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,
+             char c, short s, char d, int e);
+float g_hfa(float f0,float f1,float f2,float f3,float f4,float f5,
+            struct Hfa4f h, float tail);
+float c_hfa(float f0,float f1,float f2,float f3,float f4,float f5,
+            struct Hfa4f h, float tail);
+long g_s3(struct S3 p, int k);
+long c_s3(struct S3 p, int k);
+long g_s12(struct S12 q, int k);
+long c_s12(struct S12 q, int k);
+long g_s24(struct S24 r, int k);
+long c_s24(struct S24 r, int k);
+long g_stack_aggs(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,
+                  struct S3 p, struct S12 q, struct S24 r);
+long c_stack_aggs(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,
+                  struct S3 p, struct S12 q, struct S24 r);
+long g_gpr_exhaust(int a0,int a1,int a2,int a3,int a4,int a5,int a6,
+                   struct S12 q, int tail);
+long c_gpr_exhaust(int a0,int a1,int a2,int a3,int a4,int a5,int a6,
+                   struct S12 q, int tail);
+int g_va9(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,int a8, ...);
+int c_va9(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,int a8, ...);
+int clang_checks(void);
+#endif
+)C";
+
+static const char* kInteropGpucc = R"C(
+#include <stdio.h>
+#include <stdarg.h>
+#include "interop.h"
+
+int g_narrow(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,
+             char c, short s, char d, int e) {
+    return a0*1 + a1*2 + a2*3 + a3*4 + a4*5 + a5*6 + a6*7 + a7*8
+           + c*9 + s*10 + d*11 + e*12;
+}
+float g_hfa(float f0,float f1,float f2,float f3,float f4,float f5,
+            struct Hfa4f h, float tail) {
+    return f0*1 + f1*2 + f2*3 + f3*4 + f4*5 + f5*6
+           + h.a*7 + h.b*8 + h.c*9 + h.d*10 + tail*11;
+}
+long g_s3(struct S3 p, int k) { return p.a*100 + p.b*10 + p.c + k; }
+long g_s12(struct S12 q, int k) { return q.a*100 + q.b*10 + q.c + k; }
+long g_s24(struct S24 r, int k) { return r.a + r.b*2 + r.c*3 + k; }
+long g_stack_aggs(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,
+                  struct S3 p, struct S12 q, struct S24 r) {
+    return a0+a1+a2+a3+a4+a5+a6+a7 + p.a*100+p.b*10+p.c
+           + q.a*1000+q.b*100+q.c*10 + r.a+r.b*2+r.c*3;
+}
+long g_gpr_exhaust(int a0,int a1,int a2,int a3,int a4,int a5,int a6,
+                   struct S12 q, int tail) {
+    return a0+a1+a2+a3+a4+a5+a6 + q.a*100+q.b*10+q.c + tail*7;
+}
+int g_va9(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,int a8, ...) {
+    va_list ap; va_start(ap, a8);
+    int s = a0+a1+a2+a3+a4+a5+a6+a7+a8;
+    s += va_arg(ap, int);
+    s += va_arg(ap, int);
+    s += va_arg(ap, int);
+    va_end(ap);
+    return s;
+}
+
+int main(void) {
+    int bad = 0;
+    struct Hfa4f h = { 7, 8, 9, 10 };
+    struct S3 s3 = { 1, 2, 3 };
+    struct S12 s12 = { 4, 5, 6 };
+    struct S24 s24 = { 7, 8, 9 };
+    int exp_narrow = 1*1+2*2+3*3+4*4+5*5+6*6+7*7+8*8
+                     + (-3)*9 + (-300)*10 + 120*11 + 99*12;
+    float exp_hfa = 1*1+2*2+3*3+4*4+5*5+6*6
+                    + 7*7+8*8+9*9+10*10 + 11*11;
+    long exp_stack = (1+2+3+4+5+6+7+8) + (100+20+3)
+                     + (4000+500+60) + (7+16+27);
+    long exp_exh = (1+2+3+4+5+6+7) + (400+50+6) + 99*7;
+
+    bad += !(c_narrow(1,2,3,4,5,6,7,8,-3,-300,120,99) == exp_narrow);
+    bad += !(g_narrow(1,2,3,4,5,6,7,8,-3,-300,120,99) == exp_narrow);
+    bad += !(c_hfa(1,2,3,4,5,6,h,11) == exp_hfa);
+    bad += !(g_hfa(1,2,3,4,5,6,h,11) == exp_hfa);
+    bad += !(c_s3(s3,5) == 123+5);
+    bad += !(g_s3(s3,5) == 123+5);
+    bad += !(c_s12(s12,5) == 456+5);
+    bad += !(g_s12(s12,5) == 456+5);
+    bad += !(c_s24(s24,5) == 50+5);
+    bad += !(g_s24(s24,5) == 50+5);
+    bad += !(c_stack_aggs(1,2,3,4,5,6,7,8,s3,s12,s24) == exp_stack);
+    bad += !(g_stack_aggs(1,2,3,4,5,6,7,8,s3,s12,s24) == exp_stack);
+    bad += !(c_gpr_exhaust(1,2,3,4,5,6,7,s12,99) == exp_exh);
+    bad += !(g_gpr_exhaust(1,2,3,4,5,6,7,s12,99) == exp_exh);
+    bad += !(c_va9(1,2,3,4,5,6,7,8,9,100,200,300) == 45+600);
+    bad += !(g_va9(1,2,3,4,5,6,7,8,9,100,200,300) == 45+600);
+    bad += clang_checks();
+    printf("INTEROP bad=%d\n", bad);
+    return bad ? 1 : 0;
+}
+)C";
+
+static const char* kInteropClang = R"C(
+#include <stdarg.h>
+#include "interop.h"
+
+int c_narrow(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,
+             char c, short s, char d, int e) {
+    return a0*1 + a1*2 + a2*3 + a3*4 + a4*5 + a5*6 + a6*7 + a7*8
+           + c*9 + s*10 + d*11 + e*12;
+}
+float c_hfa(float f0,float f1,float f2,float f3,float f4,float f5,
+            struct Hfa4f h, float tail) {
+    return f0*1 + f1*2 + f2*3 + f3*4 + f4*5 + f5*6
+           + h.a*7 + h.b*8 + h.c*9 + h.d*10 + tail*11;
+}
+long c_s3(struct S3 p, int k) { return p.a*100 + p.b*10 + p.c + k; }
+long c_s12(struct S12 q, int k) { return q.a*100 + q.b*10 + q.c + k; }
+long c_s24(struct S24 r, int k) { return r.a + r.b*2 + r.c*3 + k; }
+long c_stack_aggs(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,
+                  struct S3 p, struct S12 q, struct S24 r) {
+    return a0+a1+a2+a3+a4+a5+a6+a7 + p.a*100+p.b*10+p.c
+           + q.a*1000+q.b*100+q.c*10 + r.a+r.b*2+r.c*3;
+}
+long c_gpr_exhaust(int a0,int a1,int a2,int a3,int a4,int a5,int a6,
+                   struct S12 q, int tail) {
+    return a0+a1+a2+a3+a4+a5+a6 + q.a*100+q.b*10+q.c + tail*7;
+}
+int c_va9(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,int a8, ...) {
+    va_list ap; va_start(ap, a8);
+    int s = a0+a1+a2+a3+a4+a5+a6+a7+a8;
+    s += va_arg(ap, int);
+    s += va_arg(ap, int);
+    s += va_arg(ap, int);
+    va_end(ap);
+    return s;
+}
+
+int clang_checks(void) {
+    int bad = 0;
+    struct Hfa4f h = { 7, 8, 9, 10 };
+    struct S3 s3 = { 1, 2, 3 };
+    struct S12 s12 = { 4, 5, 6 };
+    struct S24 s24 = { 7, 8, 9 };
+    int exp_narrow = 1*1+2*2+3*3+4*4+5*5+6*6+7*7+8*8
+                     + (-3)*9 + (-300)*10 + 120*11 + 99*12;
+    float exp_hfa = 1*1+2*2+3*3+4*4+5*5+6*6
+                    + 7*7+8*8+9*9+10*10 + 11*11;
+    long exp_stack = (1+2+3+4+5+6+7+8) + (100+20+3)
+                     + (4000+500+60) + (7+16+27);
+    long exp_exh = (1+2+3+4+5+6+7) + (400+50+6) + 99*7;
+    bad += !(g_narrow(1,2,3,4,5,6,7,8,-3,-300,120,99) == exp_narrow);
+    bad += !(g_hfa(1,2,3,4,5,6,h,11) == exp_hfa);
+    bad += !(g_s3(s3,5) == 123+5);
+    bad += !(g_s12(s12,5) == 456+5);
+    bad += !(g_s24(s24,5) == 50+5);
+    bad += !(g_stack_aggs(1,2,3,4,5,6,7,8,s3,s12,s24) == exp_stack);
+    bad += !(g_gpr_exhaust(1,2,3,4,5,6,7,s12,99) == exp_exh);
+    bad += !(g_va9(1,2,3,4,5,6,7,8,9,100,200,300) == 45+600);
+    return bad;
+}
+)C";
+
+static void run_test6_interop_abi() {
+    printf("\n=== Test 6: Cross-compiler ABI interop (gpucc-metal -c <-> clang -arch arm64 -c) ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string hdr = wd + "/interop.h";
+    std::string f_g = wd + "/tu_gpucc.c";
+    std::string f_c = wd + "/tu_clang.c";
+    std::string o_g = wd + "/tu_gpucc.o";
+    std::string o_c = wd + "/tu_clang.o";
+    std::string exe = wd + "/interop";
+    check(write_text(hdr, kInteropHeader) &&
+          write_text(f_g, kInteropGpucc) &&
+          write_text(f_c, kInteropClang), "t6: write interop sources");
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+    CmdResult cgcc = run_cmd(sh_quote(cli) + " -c -I " + sh_quote(wd) +
+                             " -o " + sh_quote(o_g) + " " + sh_quote(f_g) + " 2>&1");
+    check(cgcc.exit_code == 0, "t6: gpucc-metal -c ok: " + cgcc.output);
+    CmdResult ccl = run_cmd("/usr/bin/clang -arch arm64 -c -I " + sh_quote(wd) +
+                            " " + sh_quote(f_c) + " -o " + sh_quote(o_c) + " 2>&1");
+    check(ccl.exit_code == 0, "t6: clang -c ok: " + ccl.output);
+    if (cgcc.exit_code == 0 && ccl.exit_code == 0) {
+        CmdResult link = run_cmd("/usr/bin/clang -arch arm64 " + sh_quote(o_g) +
+                                 " " + sh_quote(o_c) + " -o " + sh_quote(exe) + " 2>&1");
+        check(link.exit_code == 0, "t6: cross-link ok: " + link.output);
+        if (link.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t6: native exit 0: " + run.output);
+            check(run.output == "INTEROP bad=0\n",
+                  "t6: exact output (got '" + run.output + "')");
+        }
+    }
+    if (g_fail == fails_before)
+        printf("  Test 6: PASS (narrow stack args, HFA overflow, S3/S12/S24, va9, both directions)\n");
+}
+
+// ============================================================
+// Test 7: __builtin_memcpy with <string.h> single _memcpy symbol
+// ============================================================
+static void run_test7_builtin_memcpy() {
+    printf("\n=== Test 7: __builtin_memcpy + <string.h> single U _memcpy ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string src = wd + "/mc.c";
+    std::string obj = wd + "/mc.o";
+    std::string exe = wd + "/mc";
+    const char* csrc = R"C(
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    char dst[16];
+    const char *src = "hello_world";
+    __builtin_memcpy(dst, src, 12);
+    if (dst[0] != 'h' || dst[10] != 'd' || dst[11] != 0) return 2;
+    printf("%s\n", dst);
+    memcpy(dst, "abc", 4);
+    if (dst[0] != 'a' || dst[3] != 0) return 3;
+    printf("%s\n", dst);
+    return 0;
+}
+)C";
+    check(write_text(src, csrc), "t7: write mc.c");
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+    CmdResult comp = run_cmd(sh_quote(cli) + " -c -o " + sh_quote(obj) + " " +
+                             sh_quote(src) + " 2>&1");
+    check(comp.exit_code == 0, "t7: gpucc-metal -c ok: " + comp.output);
+    if (comp.exit_code == 0) {
+        CmdResult nm = run_cmd("/usr/bin/nm -u " + sh_quote(obj) + " 2>&1");
+        check(nm.exit_code == 0, "t7: nm ok: " + nm.output);
+        int memcpy_syms = 0;
+        size_t pos = 0;
+        while (pos <= nm.output.size()) {
+            size_t e = nm.output.find('\n', pos);
+            std::string line = (e == std::string::npos) ? nm.output.substr(pos)
+                                                        : nm.output.substr(pos, e - pos);
+            size_t a = line.find_first_not_of(" \t\r");
+            if (a != std::string::npos) {
+                line = line.substr(a);
+                while (!line.empty() &&
+                       (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                    line.pop_back();
+                if (line == "_memcpy" || line == "U _memcpy") memcpy_syms++;
+            }
+            if (e == std::string::npos) break;
+            pos = e + 1;
+        }
+        check(memcpy_syms == 1,
+              "t7: exactly one U _memcpy (got " + std::to_string(memcpy_syms) + ")");
+        CmdResult link = run_cmd("/usr/bin/clang -arch arm64 " + sh_quote(obj) +
+                                 " -o " + sh_quote(exe) + " 2>&1");
+        check(link.exit_code == 0, "t7: link ok: " + link.output);
+        if (link.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t7: native exit 0: " + run.output);
+            check(run.output == "hello_world\nabc\n",
+                  "t7: exact output (got '" + run.output + "')");
+        }
+    }
+    if (g_fail == fails_before) printf("  Test 7: PASS (single _memcpy symbol + native exec)\n");
+}
+
+// ============================================================
+// Test 8: Function-local static pointer/address initializers
+// ============================================================
+static void run_test8_static_ptr_init() {
+    printf("\n=== Test 8: Function-local static pointer initializers ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string src = wd + "/static_ptr.c";
+    std::string exe = wd + "/static_ptr";
+    const char* csrc = R"C(
+#include <stdio.h>
+int g_val = 42;
+int g_arr[4] = { 11, 22, 33, 44 };
+static int op_add(int a, int b) { return a + b; }
+static int check_static(void) {
+    static int *sp = &g_val;
+    static int *sp2 = &g_arr[2];
+    static int *sp3 = &g_arr[2] + 1;
+    static const char *ss = "static_str";
+    static int (*sfn)(int, int) = op_add;
+    if (*sp != 42) return 1;
+    if (*sp2 != 33) return 2;
+    if (*sp3 != 44) return 3;
+    if (ss[0] != 's' || ss[8] != 't' || ss[9] != 'r' || ss[10] != 0) return 4;
+    if (sfn(20, 22) != 42) return 5;
+    return 0;
+}
+int main(void) {
+    int a = check_static();
+    int b = check_static();
+    if (a != 0 || b != 0) { printf("STATICPTR fail %d %d\n", a, b); return 1; }
+    printf("STATICPTR ok\n");
+    return 0;
+}
+)C";
+    check(write_text(src, csrc), "t8: write static_ptr.c");
+    bool ok = false;
+    std::string err;
+    CmdResult run = compile_link_run(src, exe, &ok, nullptr, &err);
+    check(ok, "t8: compile ok: " + err);
+    if (ok) {
+        check(run.exit_code == 0, "t8: native exit 0: " + run.output);
+        check(run.output == "STATICPTR ok\n", "t8: exact output (got '" + run.output + "')");
+    }
+    if (g_fail == fails_before) printf("  Test 8: PASS (&g_val, &g_arr[2], string literal, function pointer)\n");
+}
+
+// ============================================================
+// Test 5: Full-compiler M4 benchmark (100 TUs / 500 TUs)
+// ============================================================
+static std::string make_bench_tu(int id) {
+    char buf[2048];
+    snprintf(buf, sizeof(buf),
+        "#include <stdio.h>\n"
+        "struct Pair { int a; int b; };\n"
+        "static int g_seed = %d;\n"
+        "static int addmul(int x, int y) { return x * 3 + y * 2; }\n"
+        "static struct Pair mkpair(int x) { struct Pair p = { .a = x + g_seed, .b = x * 2 }; return p; }\n"
+        "static int sum_loop(int n) { int s = 0; for (int i = 1; i <= n; i++) s += i; return s; }\n"
+        "static double scale(double x, int k) { return x * (double)k + 0.5; }\n"
+        "int main(void) {\n"
+        "    struct Pair p = mkpair(%d);\n"
+        "    int r = addmul(p.a, p.b) + sum_loop(5);\n"
+        "    double d = scale(1.5, p.b);\n"
+        "    if (d < 0.0) r += 1;\n"
+        "    printf(\"BENCH_TU %d r=%%d\\n\", r);\n"
+        "    return 0;\n"
+        "}\n", id % 17, id % 17, id);
+    return std::string(buf);
+}
+
+static void run_bench_batch(int num_tus) {
+    std::string wd = make_work_dir();
+    std::string cdir = wd + "/clang_out";
+    mkdir(cdir.c_str(), 0755);
+    std::vector<std::string> files;
+    for (int i = 0; i < num_tus; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "/tu_%04d.c", i);
+        std::string p = wd + name;
+        files.push_back(p);
+        write_text(p, make_bench_tu(i));
+    }
+    GpuccCompileOptions opts;
+    opts.input_files = files;
+    opts.include_dirs = default_inc_dirs();
+    opts.compile_only = true;
+
+    const int warmups = 3;
+    const int timed = 5;
+    std::string sample_obj = wd + "/sample_tu.o";
+    double fg = 0.0, fw = 0.0, dg = 0.0, dw = 0.0, cg = 0.0, cw = 0.0;
+    double lg = 0.0, mg = 0.0, bw = 0.0, tw = 0.0;
+    GpuccProfile last_prof;
+    bool all_ok = true;
+    std::string err;
+
+    for (int r = 0; r < warmups + timed; r++) {
+        MetalMachoOutput mo;
+        GpuccProfile prof;
+        std::string e;
+        bool ok = gpucc_compile_metal(opts, mo, &prof, &e);
+        if (!ok) { all_ok = false; err = e; break; }
+        if (r == warmups + timed - 1) {
+            last_prof = prof;
+            write_macho_file(mo, (uint32_t)(num_tus / 2), sample_obj);
+        }
+        if (r >= warmups) {
+            fg += prof.frontend_gpu_ms; fw += prof.frontend_wall_ms;
+            dg += prof.decl_gpu_ms; dw += prof.decl_wall_ms;
+            cg += prof.codegen_gpu_ms; cw += prof.codegen_wall_ms;
+            lg += prof.lower_gpu_ms; mg += prof.macho_gpu_ms;
+            bw += prof.backend_wall_ms; tw += prof.total_wall_ms;
+        }
+    }
+    if (!all_ok) {
+        printf("  bench %d TUs FAILED: %s\n", num_tus, err.c_str());
+        g_fail++;
+        return;
+    }
+    double inv = 1.0 / (double)timed;
+    fg *= inv; fw *= inv; dg *= inv; dw *= inv; cg *= inv; cw *= inv;
+    lg *= inv; mg *= inv; bw *= inv; tw *= inv;
+
+    // Verify sampled TU executes natively.
+    std::string exe = wd + "/sample_tu";
+    CmdResult link = run_cmd("/usr/bin/clang -arch arm64 " + sh_quote(sample_obj) + " -o " + sh_quote(exe) + " 2>&1");
+    CmdResult run = link.exit_code == 0 ? run_cmd(sh_quote(exe) + " 2>&1") : CmdResult{};
+    bool sample_ok = (link.exit_code == 0 && run.exit_code == 0 &&
+                      run.output.find("BENCH_TU ") != std::string::npos);
+    if (!sample_ok) g_fail++;
+
+    // clang -O0 -c same TU batch (one clang process compiling all TUs).
+    std::string cmd = "cd " + sh_quote(cdir) + " && /usr/bin/clang -O0 -c";
+    for (const auto& f : files) cmd += " " + sh_quote(f);
+    cmd += " 2>&1";
+    auto tc0 = std::chrono::high_resolution_clock::now();
+    CmdResult cc = run_cmd(cmd);
+    auto tc1 = std::chrono::high_resolution_clock::now();
+    double clang_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+    bool clang_ok = (cc.exit_code == 0);
+
+    printf("--- Benchmark: %d TUs (%u functions, %u tokens) ---\n",
+           num_tus, last_prof.num_funcs, last_prof.num_tokens);
+    printf("  avg of %d timed runs after %d warmups (shader compile excluded)\n", timed, warmups);
+    printf("  vfs:            %8.3f ms wall\n", last_prof.vfs_ms);
+    printf("  frontend:       %8.3f ms GPU   %8.3f ms wall\n", fg, fw);
+    printf("  decl pass:      %8.3f ms GPU   %8.3f ms wall\n", dg, dw);
+    printf("  func codegen:   %8.3f ms GPU   %8.3f ms wall\n", cg, cw);
+    printf("  arm64 lowering: %8.3f ms GPU\n", lg);
+    printf("  macho emit:     %8.3f ms GPU\n", mg);
+    printf("  backend total:  %8.3f ms wall\n", bw);
+    printf("  gpucc total:    %8.3f ms wall (IR ops=%llu, code words=%llu, obj bytes=%llu)\n",
+           tw, (unsigned long long)last_prof.total_ir_ops,
+           (unsigned long long)last_prof.total_code_words,
+           (unsigned long long)last_prof.total_obj_bytes);
+    printf("  clang -O0 -c:   %8.3f ms wall (%s)\n", clang_ms, clang_ok ? "ok" : "FAILED");
+    if (clang_ok && clang_ms > 0.0) {
+        printf("  gpucc speedup vs clang: %.1fx  (gpucc %.1f ms / clang %.1f ms)\n",
+               (tw > 0.0) ? (clang_ms / tw) : 0.0, tw, clang_ms);
+    }
+    printf("  sampled TU native execution: %s (output: %s)\n",
+           sample_ok ? "PASS" : "FAIL", run.output.c_str());
+    if (!clang_ok) g_fail++; else g_pass++;
+    if (!sample_ok) g_fail++; else g_pass++;
+    (void)last_prof;
+}
+
+static void run_benchmark() {
+    printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
+    run_bench_batch(100);
+    run_bench_batch(500);
+}
+
+int main(int argc, char** argv) {
+    bool bench = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--bench") == 0) bench = true;
+    }
+    if (bench) {
+        run_benchmark();
+        printf("\nBENCH RESULT: %s (%d checks passed, %d failed)\n",
+               g_fail == 0 ? "PASS" : "FAIL", g_pass, g_fail);
+        return g_fail == 0 ? 0 : 1;
+    }
+    run_test1_cli();
+    run_test2_torture();
+    run_test3_multitu();
+    run_test4_edges();
+    run_test6_interop_abi();
+    run_test7_builtin_memcpy();
+    run_test8_static_ptr_init();
+    printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

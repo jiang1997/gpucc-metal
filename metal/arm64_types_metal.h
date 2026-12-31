@@ -178,6 +178,23 @@ enum A64IrOpcode : uint8_t {
     A64_IR_FCVTZS64,
     A64_IR_FCVTZU32,
     A64_IR_FCVTZU64,
+    // Phase 3C: mixed-width int <-> FP conversions
+    A64_IR_SCVTF_W2D,    // scvtf d_r1, w_r2
+    A64_IR_UCVTF_W2D,    // ucvtf d_r1, w_r2
+    A64_IR_SCVTF_X2S,    // scvtf s_r1, x_r2
+    A64_IR_UCVTF_X2S,    // ucvtf s_r1, x_r2
+    A64_IR_FCVTZS_D2W,   // fcvtzs w_r1, d_r2
+    A64_IR_FCVTZU_D2W,   // fcvtzu w_r1, d_r2
+    A64_IR_FCVTZS_S2X,   // fcvtzs x_r1, s_r2
+    A64_IR_FCVTZU_S2X,   // fcvtzu x_r1, s_r2
+    // Phase 3C: bit manipulation
+    A64_IR_REV16_32,     // rev16 w_r1, w_r2
+    A64_IR_REV32,        // rev w_r1, w_r2
+    A64_IR_REV64,        // rev x_r1, x_r2
+    A64_IR_CLZ32,        // clz w_r1, w_r2
+    A64_IR_CLZ64,        // clz x_r1, x_r2
+    A64_IR_RBIT32,       // rbit w_r1, w_r2
+    A64_IR_RBIT64,       // rbit x_r1, x_r2
     A64_IR_COUNT
 };
 

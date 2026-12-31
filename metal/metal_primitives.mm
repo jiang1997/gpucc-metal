@@ -94,6 +94,25 @@ id<MTLLibrary> metal_load_library(id<MTLDevice> dev, const char* shader_file) {
             std::string dcl_src = metal_read_text_file((dir + "/decl_common.metal").c_str());
             shader_src.replace(dclpos, dclinc.size(), dcl_src);
         }
+        // codegen_common.metal itself includes arm64_common.metal and
+        // decl_common.metal; expand it first, then expand those includes.
+        const std::string cginc = "#include \"codegen_common.metal\"";
+        size_t cgpos = shader_src.find(cginc);
+        if (cgpos != std::string::npos) {
+            std::string cg_src = metal_read_text_file((dir + "/codegen_common.metal").c_str());
+            shader_src.replace(cgpos, cginc.size(), cg_src);
+            // expand nested includes inserted above
+            size_t p = shader_src.find("#include \"arm64_common.metal\"");
+            if (p != std::string::npos) {
+                std::string s = metal_read_text_file((dir + "/arm64_common.metal").c_str());
+                shader_src.replace(p, std::string("#include \"arm64_common.metal\"").size(), s);
+            }
+            p = shader_src.find("#include \"decl_common.metal\"");
+            if (p != std::string::npos) {
+                std::string s = metal_read_text_file((dir + "/decl_common.metal").c_str());
+                shader_src.replace(p, std::string("#include \"decl_common.metal\"").size(), s);
+            }
+        }
         shader_src = "#include <metal_stdlib>\n" + shader_src;
 
         NSString* src = [[NSString alloc] initWithBytes:shader_src.data()

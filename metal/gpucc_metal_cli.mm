@@ -1,0 +1,175 @@
+#include "gpu_compiler_metal.h"
+#include "gpu_arm64_macho_metal.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <string>
+#include <vector>
+#include <unistd.h>
+
+#ifndef METAL_SRC_DIR
+#define METAL_SRC_DIR "."
+#endif
+#ifndef GPUCC_REPO_DIR
+#define GPUCC_REPO_DIR ".."
+#endif
+
+static std::string sh_quote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+static std::string base_object_name(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) base = base.substr(0, dot);
+    return base + ".o";
+}
+
+static void print_profile(const GpuccProfile& p, double link_ms) {
+    fprintf(stderr, "=== gpucc-metal profile ===\n");
+    fprintf(stderr, "  TUs: %u  tokens: %u  functions: %u  IR ops: %llu\n",
+            p.num_tus, p.num_tokens, p.num_funcs,
+            (unsigned long long)p.total_ir_ops);
+    fprintf(stderr, "  code words: %llu  object bytes: %llu\n",
+            (unsigned long long)p.total_code_words,
+            (unsigned long long)p.total_obj_bytes);
+    fprintf(stderr, "  vfs:              %8.3f ms wall\n", p.vfs_ms);
+    fprintf(stderr, "  frontend:         %8.3f ms GPU  %8.3f ms wall\n",
+            p.frontend_gpu_ms, p.frontend_wall_ms);
+    fprintf(stderr, "  decl pass:        %8.3f ms GPU  %8.3f ms wall\n",
+            p.decl_gpu_ms, p.decl_wall_ms);
+    fprintf(stderr, "  func codegen:     %8.3f ms GPU  %8.3f ms wall\n",
+            p.codegen_gpu_ms, p.codegen_wall_ms);
+    fprintf(stderr, "  arm64 lowering:   %8.3f ms GPU\n", p.lower_gpu_ms);
+    fprintf(stderr, "  macho emit:       %8.3f ms GPU\n", p.macho_gpu_ms);
+    fprintf(stderr, "  backend total:    %8.3f ms wall\n", p.backend_wall_ms);
+    if (link_ms > 0.0) fprintf(stderr, "  link (clang):     %8.3f ms wall\n", link_ms);
+    fprintf(stderr, "  total wall:       %8.3f ms\n", p.total_wall_ms + link_ms);
+}
+
+int main(int argc, char** argv) {
+    GpuccCompileOptions opts;
+    std::vector<std::string> inputs;
+    std::string out_path;
+    bool compile_only = false;
+    bool emit_profile = false;
+    std::vector<std::string> user_inc;
+    std::vector<std::string> defines;
+    std::vector<std::string> link_args;
+
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "-c") { compile_only = true; continue; }
+        if (a == "--profile") { emit_profile = true; continue; }
+        if (a == "-o") {
+            if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: -o requires an argument\n"); return 1; }
+            out_path = argv[++i]; continue;
+        }
+        if (a == "-I") {
+            if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: -I requires an argument\n"); return 1; }
+            user_inc.push_back(argv[++i]); continue;
+        }
+        if (a.rfind("-I", 0) == 0 && a.size() > 2) { user_inc.push_back(a.substr(2)); continue; }
+        if (a == "-D") {
+            if (i + 1 >= argc) { fprintf(stderr, "gpucc-metal: -D requires an argument\n"); return 1; }
+            defines.push_back(argv[++i]); continue;
+        }
+        if (a.rfind("-D", 0) == 0 && a.size() > 2) { defines.push_back(a.substr(2)); continue; }
+        if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-W", 0) == 0) {
+            link_args.push_back(a); continue;
+        }
+        if (!a.empty() && a[0] == '-') {
+            fprintf(stderr, "gpucc-metal: unknown option: %s\n", a.c_str());
+            return 1;
+        }
+        inputs.push_back(a);
+    }
+    if (inputs.empty()) {
+        fprintf(stderr, "usage: gpucc-metal [-c] [-o <out>] [-I <dir>]... [-D <macro>[=<val>]]... [--profile] <file1.c> [file2.c ...]\n");
+        return 1;
+    }
+
+    opts.input_files = inputs;
+    opts.defines = defines;
+    opts.link_args = link_args;
+    opts.output_path = out_path;
+    opts.compile_only = compile_only;
+    opts.emit_profile = emit_profile;
+    opts.include_dirs = user_inc;
+    opts.include_dirs.push_back(std::string(METAL_SRC_DIR) + "/include_darwin");
+    opts.include_dirs.push_back(std::string(GPUCC_REPO_DIR) + "/include");
+
+    MetalMachoOutput macho;
+    GpuccProfile prof;
+    std::string err;
+    if (!gpucc_compile_metal(opts, macho, &prof, &err)) {
+        fprintf(stderr, "gpucc-metal: %s\n", err.c_str());
+        return 1;
+    }
+
+    double link_ms = 0.0;
+    if (compile_only) {
+        for (uint32_t t = 0; t < macho.num_tus; t++) {
+            std::string outp;
+            if (!out_path.empty() && macho.num_tus == 1u) outp = out_path;
+            else if (!out_path.empty()) outp = out_path + "." + std::to_string(t) + ".o";
+            else outp = base_object_name(inputs[t]);
+            if (!write_macho_file(macho, t, outp)) {
+                fprintf(stderr, "gpucc-metal: failed to write %s\n", outp.c_str());
+                return 1;
+            }
+        }
+    } else {
+        std::vector<std::string> temps;
+        auto unlink_temps = [&]() {
+            for (const auto& t : temps) unlink(t.c_str());
+        };
+        for (uint32_t t = 0; t < macho.num_tus; t++) {
+            const char* tmpdir = getenv("TMPDIR");
+            if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+            std::string tmpl = std::string(tmpdir) + "/gpucc_obj_XXXXXX.o";
+            std::vector<char> buf(tmpl.begin(), tmpl.end());
+            buf.push_back('\0');
+            int fd = mkstemps(buf.data(), 2);
+            if (fd < 0) {
+                unlink_temps();
+                fprintf(stderr, "gpucc-metal: mkstemps failed\n");
+                return 1;
+            }
+            close(fd);
+            std::string p = buf.data();
+            if (!write_macho_file(macho, t, p)) {
+                unlink(p.c_str());
+                unlink_temps();
+                fprintf(stderr, "gpucc-metal: failed to write temp object\n");
+                return 1;
+            }
+            temps.push_back(p);
+        }
+        std::string out = out_path.empty() ? "a.out" : out_path;
+        std::string cmd = "/usr/bin/clang -arch arm64";
+        for (const auto& la : link_args) cmd += " " + sh_quote(la);
+        for (const auto& t : temps) cmd += " " + sh_quote(t);
+        cmd += " -o " + sh_quote(out);
+        auto tl0 = std::chrono::high_resolution_clock::now();
+        int rc = system(cmd.c_str());
+        auto tl1 = std::chrono::high_resolution_clock::now();
+        link_ms = std::chrono::duration<double, std::milli>(tl1 - tl0).count();
+        for (const auto& t : temps) unlink(t.c_str());
+        if (rc != 0) {
+            fprintf(stderr, "gpucc-metal: link failed: %s\n", cmd.c_str());
+            return 1;
+        }
+    }
+    if (emit_profile) print_profile(prof, link_ms);
+    return 0;
+}

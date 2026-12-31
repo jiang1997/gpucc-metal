@@ -424,6 +424,21 @@ static bool a64v_validate_input(const GpuArm64Input& in, std::string& err) {
                     case A64_IR_FCVTZS64:
                     case A64_IR_FCVTZU32:
                     case A64_IR_FCVTZU64:
+                    case A64_IR_SCVTF_W2D:
+                    case A64_IR_UCVTF_W2D:
+                    case A64_IR_SCVTF_X2S:
+                    case A64_IR_UCVTF_X2S:
+                    case A64_IR_FCVTZS_D2W:
+                    case A64_IR_FCVTZU_D2W:
+                    case A64_IR_FCVTZS_S2X:
+                    case A64_IR_FCVTZU_S2X:
+                    case A64_IR_REV16_32:
+                    case A64_IR_REV32:
+                    case A64_IR_REV64:
+                    case A64_IR_CLZ32:
+                    case A64_IR_CLZ64:
+                    case A64_IR_RBIT32:
+                    case A64_IR_RBIT64:
                         if (a64v_is_sp(o.r1) || a64v_is_sp(o.r2))
                             return fail("SP used in FP conversion instruction");
                         break;

@@ -520,7 +520,22 @@ kernel void k_arm64_lower_count(
             case A64_IR_FCVTZS32:
             case A64_IR_FCVTZS64:
             case A64_IR_FCVTZU32:
-            case A64_IR_FCVTZU64: wc += 1u; break;
+            case A64_IR_FCVTZU64:
+            case A64_IR_SCVTF_W2D:
+            case A64_IR_UCVTF_W2D:
+            case A64_IR_SCVTF_X2S:
+            case A64_IR_UCVTF_X2S:
+            case A64_IR_FCVTZS_D2W:
+            case A64_IR_FCVTZU_D2W:
+            case A64_IR_FCVTZS_S2X:
+            case A64_IR_FCVTZU_S2X:
+            case A64_IR_REV16_32:
+            case A64_IR_REV32:
+            case A64_IR_REV64:
+            case A64_IR_CLZ32:
+            case A64_IR_CLZ64:
+            case A64_IR_RBIT32:
+            case A64_IR_RBIT64: wc += 1u; break;
             default: break;
         }
     }
@@ -990,6 +1005,51 @@ kernel void k_arm64_lower_emit(
                 break;
             case A64_IR_FCVTZU64:
                 code[w++] = 0x9E790000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_SCVTF_W2D:
+                code[w++] = 0x1E620000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_UCVTF_W2D:
+                code[w++] = 0x1E630000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_SCVTF_X2S:
+                code[w++] = 0x9E220000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_UCVTF_X2S:
+                code[w++] = 0x9E230000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_FCVTZS_D2W:
+                code[w++] = 0x1E780000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_FCVTZU_D2W:
+                code[w++] = 0x1E790000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_FCVTZS_S2X:
+                code[w++] = 0x9E380000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_FCVTZU_S2X:
+                code[w++] = 0x9E390000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_REV16_32:
+                code[w++] = 0x5AC00400u | (r2 << 5) | r1;
+                break;
+            case A64_IR_REV32:
+                code[w++] = 0x5AC00800u | (r2 << 5) | r1;
+                break;
+            case A64_IR_REV64:
+                code[w++] = 0xDAC00C00u | (r2 << 5) | r1;
+                break;
+            case A64_IR_CLZ32:
+                code[w++] = 0x5AC01000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_CLZ64:
+                code[w++] = 0xDAC01000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_RBIT32:
+                code[w++] = 0x5AC00000u | (r2 << 5) | r1;
+                break;
+            case A64_IR_RBIT64:
+                code[w++] = 0xDAC00000u | (r2 << 5) | r1;
                 break;
             default: break;
         }

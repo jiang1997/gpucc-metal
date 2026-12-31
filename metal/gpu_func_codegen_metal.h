@@ -1,0 +1,65 @@
+#pragma once
+
+#include "codegen_types_metal.h"
+#include "common_metal.h"
+#include "gpu_decl_pass_metal.h"
+
+#include <string>
+#include <vector>
+#include <stdint.h>
+
+#ifdef __OBJC__
+
+// Host RAII output of the GPU function codegen pass (Phase 3C).
+struct MetalFuncCodegenOutput {
+    MetalFuncCodegenOutput() = default;
+    ~MetalFuncCodegenOutput() { release(); }
+    MetalFuncCodegenOutput(const MetalFuncCodegenOutput&) = delete;
+    MetalFuncCodegenOutput& operator=(const MetalFuncCodegenOutput&) = delete;
+
+    void release() {
+        job_slices.release();
+        ops.release();
+        ro.release();
+        statics.release();
+        sinit.release();
+        srel.release();
+        ltypes.release();
+        lfields.release();
+        lparams.release();
+        rosyms.release();
+        extsyms.release();
+        scratch.release();
+        num_jobs = 0;
+        tu_job_start.clear();
+    }
+
+    MetalBuffer job_slices; // CgJobSlice[num_jobs]
+    MetalBuffer ops;        // Arm64IrOp[sum op_cap]
+    MetalBuffer ro;         // uchar[sum ro_cap]
+    MetalBuffer statics;    // CgStaticVar[sum static_cap]
+    MetalBuffer sinit;      // uchar[sum sinit_cap]
+    MetalBuffer srel;       // CgSReloc[sum srel_cap]
+    MetalBuffer ltypes;     // TypeRec[sum ltype_cap]
+    MetalBuffer lfields;    // FieldRec[sum lfield_cap]
+    MetalBuffer lparams;    // FuncParamRec[sum lparam_cap]
+    MetalBuffer rosyms;     // CgLocalRoSym[sum rosym_cap]
+    MetalBuffer extsyms;    // CgExtSym[sum extsym_cap]
+    MetalBuffer scratch;    // uchar[sum CG_JOB_SCRATCH_BYTES]
+
+    uint32_t num_jobs = 0;
+    std::vector<uint32_t> tu_job_start; // host-side dense job range per TU
+
+    const CgJobSlice* jobs() const { return job_slices.ptr<CgJobSlice>(); }
+};
+
+// Runs k_func_codegen_metal (1 thread per FuncJob, parallel across all TUs).
+bool run_gpu_func_codegen_metal(
+    const MetalTokenStreamSoA& ts,
+    const MetalDeclOutput& decl,
+    MetalFuncCodegenOutput& out,
+    double* out_gpu_ms = nullptr,
+    double* out_wall_ms = nullptr,
+    std::string* out_error = nullptr);
+
+#endif // __OBJC__
