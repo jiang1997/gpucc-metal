@@ -4,12 +4,17 @@
 #include "common_metal.h"
 #include "gpu_arm64_macho_metal.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char** environ;
 
 // ============================================================
 // Host-side ARM64 Extended Inline Assembly & File-Scope Asm Emitter
@@ -461,14 +466,81 @@ static inline bool asm_build_tu_source(
     return true;
 }
 
-static inline std::string asm_sh_quote(const std::string& s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
+static inline bool asm_path_executable(const char* p) {
+    return access(p, X_OK) == 0;
+}
+
+// Spawn `exe` with `args` (argv[0] is supplied automatically) and wait for it.
+// Uses posix_spawn for absolute/relative paths and posix_spawnp for bare names
+// (PATH lookup). Zero /bin/sh and zero macOS system() global mutex.
+static inline bool asm_spawn_wait(const char* exe, const std::vector<std::string>& args) {
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2u);
+    argv.push_back(const_cast<char*>(exe));
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    int rc = (strchr(exe, '/') != nullptr)
+        ? posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ)
+        : posix_spawnp(&pid, exe, nullptr, nullptr, argv.data(), environ);
+    if (rc != 0) return false;
+    int status = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, 0);
+        if (w == pid) break;
+        if (w < 0 && errno == EINTR) continue;
+        return false;
     }
-    out += "'";
-    return out;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// Resolve host toolchain paths once per process (thread-safe C++11 statics).
+static inline const std::string& asm_resolve_clang_bin() {
+    static const std::string path = []() -> std::string {
+        static const char* const cands[] = {
+            "/Library/Developer/CommandLineTools/usr/bin/clang",
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"
+        };
+        for (const char* c : cands) {
+            if (asm_path_executable(c)) return std::string(c);
+        }
+        return std::string("/usr/bin/clang");
+    }();
+    return path;
+}
+
+static inline const std::string& asm_resolve_darwin_ld_bin() {
+    static const std::string path = []() -> std::string {
+        static const char* const cands[] = {
+            "/Library/Developer/CommandLineTools/usr/bin/ld",
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld"
+        };
+        for (const char* c : cands) {
+            if (asm_path_executable(c)) return std::string(c);
+        }
+        return std::string("/usr/bin/ld");
+    }();
+    return path;
+}
+
+static inline const std::string& asm_resolve_elf_ld_bin() {
+    static const std::string path = []() -> std::string {
+        if (asm_path_executable("/opt/homebrew/bin/aarch64-elf-ld")) {
+            return std::string("/opt/homebrew/bin/aarch64-elf-ld");
+        }
+        return std::string("aarch64-elf-ld"); // posix_spawnp PATH fallback
+    }();
+    return path;
+}
+
+static inline const std::string& asm_resolve_elf_objcopy_bin() {
+    static const std::string path = []() -> std::string {
+        if (asm_path_executable("/opt/homebrew/bin/aarch64-elf-objcopy")) {
+            return std::string("/opt/homebrew/bin/aarch64-elf-objcopy");
+        }
+        return std::string("aarch64-elf-objcopy"); // posix_spawnp PATH fallback
+    }();
+    return path;
 }
 
 // Assemble TU asm source and merge with GPU-emitted .o into out_merged_bytes via ld -r.
@@ -519,45 +591,79 @@ static inline bool asm_assemble_and_merge_tu(
         return false;
     }
 
-    std::string target = emit_elf64 ? "aarch64-linux-gnu" : "arm64-apple-darwin";
-    std::string extra_flags = emit_elf64 ? "" : " -mmacosx-version-min=14.0";
-    std::string as_cmd = "/usr/bin/clang --target=" + target + extra_flags + " -c -x assembler " +
-                         asm_sh_quote(p_s) + " -o " + asm_sh_quote(p_asm);
-    if (system(as_cmd.c_str()) != 0) {
+    const std::string& clang_bin = asm_resolve_clang_bin();
+    bool as_ok = false;
+    // Prefer direct clang -cc1as: skips the clang driver + xcrun shim entirely.
+    if (clang_bin != "/usr/bin/clang") {
+        std::vector<std::string> args = {
+            "-cc1as",
+            "-triple", emit_elf64 ? "aarch64-unknown-linux-gnu" : "arm64-apple-macosx14.0.0",
+            "-filetype", "obj",
+            "-target-cpu", emit_elf64 ? "generic" : "apple-m1",
+            "-target-feature", emit_elf64 ? "+v8a" : "+v8.5a",
+            "-target-feature", "+fp-armv8",
+            "-target-feature", "+neon",
+            "-mrelocation-model", "pic",
+            "-o", p_asm,
+            p_s
+        };
+        as_ok = asm_spawn_wait(clang_bin.c_str(), args);
+    }
+    if (!as_ok) {
+        // Fallback to the regular clang driver interface.
+        std::vector<std::string> args;
+        args.push_back(emit_elf64 ? "--target=aarch64-linux-gnu" : "--target=arm64-apple-darwin");
+        if (!emit_elf64) args.push_back("-mmacosx-version-min=14.0");
+        args.push_back("-c");
+        args.push_back("-x");
+        args.push_back("assembler");
+        args.push_back(p_s);
+        args.push_back("-o");
+        args.push_back(p_asm);
+        as_ok = asm_spawn_wait(clang_bin.c_str(), args);
+    }
+    if (!as_ok) {
         cleanup();
         out_error = "asm merge: assembler failed";
         return false;
     }
 
-    std::string ld_cmd;
     if (emit_elf64) {
-        const char* ld_bin = (access("/opt/homebrew/bin/aarch64-elf-ld", X_OK) == 0)
-            ? "/opt/homebrew/bin/aarch64-elf-ld" : "aarch64-elf-ld";
-        ld_cmd = std::string(ld_bin) + " -r " + asm_sh_quote(p_gpu) + " " +
-                 asm_sh_quote(p_asm) + " -o " + asm_sh_quote(p_mrg);
-    } else {
-        ld_cmd = "/usr/bin/ld -r -arch arm64 -platform_version macos 14.0 14.0";
-        for (const auto& ls : localize_syms) {
-            ld_cmd += " -unexported_symbol " + asm_sh_quote("_" + ls);
+        const std::string& ld_bin = asm_resolve_elf_ld_bin();
+        if (!asm_spawn_wait(ld_bin.c_str(), {"-r", p_gpu, p_asm, "-o", p_mrg})) {
+            cleanup();
+            out_error = "asm merge: relocatable ld -r failed";
+            return false;
         }
-        ld_cmd += " " + asm_sh_quote(p_gpu) + " " + asm_sh_quote(p_asm) +
-                  " -o " + asm_sh_quote(p_mrg);
-    }
-    if (system(ld_cmd.c_str()) != 0) {
-        cleanup();
-        out_error = "asm merge: relocatable ld -r failed";
-        return false;
+    } else {
+        const std::string& ld_bin = asm_resolve_darwin_ld_bin();
+        std::vector<std::string> args = {
+            "-r", "-arch", "arm64", "-platform_version", "macos", "14.0", "14.0"
+        };
+        for (const auto& ls : localize_syms) {
+            args.push_back("-unexported_symbol");
+            args.push_back("_" + ls);
+        }
+        args.push_back(p_gpu);
+        args.push_back(p_asm);
+        args.push_back("-o");
+        args.push_back(p_mrg);
+        if (!asm_spawn_wait(ld_bin.c_str(), args)) {
+            cleanup();
+            out_error = "asm merge: relocatable ld -r failed";
+            return false;
+        }
     }
 
     if (emit_elf64 && !localize_syms.empty()) {
-        const char* oc_bin = (access("/opt/homebrew/bin/aarch64-elf-objcopy", X_OK) == 0)
-            ? "/opt/homebrew/bin/aarch64-elf-objcopy" : "aarch64-elf-objcopy";
-        std::string oc_cmd = std::string(oc_bin);
+        const std::string& oc_bin = asm_resolve_elf_objcopy_bin();
+        std::vector<std::string> args;
         for (const auto& ls : localize_syms) {
-            oc_cmd += " -L " + asm_sh_quote(ls);
+            args.push_back("-L");
+            args.push_back(ls);
         }
-        oc_cmd += " " + asm_sh_quote(p_mrg);
-        if (system(oc_cmd.c_str()) != 0) {
+        args.push_back(p_mrg);
+        if (!asm_spawn_wait(oc_bin.c_str(), args)) {
             cleanup();
             out_error = "asm merge: symbol localization failed";
             return false;

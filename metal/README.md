@@ -169,5 +169,58 @@ suites or byte-for-byte Clang output diffs:
 | **`tests/kernel_features_test.c`** (GNU C / kernel suite) | 1 | 1,948 | 6 | 1,551 | 9.5 KB | `KERNEL FEATURES TEST: ALL PASSED` (`-funsigned-char`, `__attribute__((alias))`, `__builtin_constant_p` dead-branch elim, `_Generic`, `__auto_type`, `__builtin_choose_expr`, `__builtin_types_compatible_p`, `__builtin_ffs*`, `__builtin_*_overflow`, `__builtin_strlen`, range designators) |
 | **Linux v6.12 `lib/` (11 unmodified kernel modules)** | 12 | 51,170 | 317 | 105,215 | 474 KB | `rbtree.c`, `sort.c`, `bsearch.c`, `list_sort.c`, `crc8.c`, `crc16.c`, `crc-ccitt.c`, `crypto/sha256.c`, `crypto/chacha.c`, `crypto/libchacha.c`, `siphash.c` — single GPU batch (~415 ms warm wall), NIST SHA-256/224, RFC 8439 ChaCha20, SipHash-2-4, RB-tree & stable `list_sort` 100% byte-for-byte identical to Apple Clang |
 | **ARM64 ELF64 + EL1 Inline Asm + Linux 6.12 `lib/` QEMU Kernel** | 8 | 39,699 | 219 | 94,102 | 475 KB | Single GPU batch (~374 ms warm wall) emitting ELF64 (`EM_AARCH64`, `gpu_elf64.metal`) + extended inline asm (`mrs CurrentEL`/`MIDR_EL1`/`CNTFRQ_EL0`/`CNTVCT_EL0`, `ldaxr`/`stlxr` CAS, `asm goto`, `dmb`, PSCI `hvc #0`), linked with `aarch64-elf-ld` and booted live in `qemu-system-aarch64 -M virt -cpu cortex-a72` running unmodified Linux 6.12 `rbtree`/`sort`/`bsearch`/`list_sort`/`crc16`/`sha256`/`siphash` in EL1 (`0 failures`) |
-| **Upstream Linux 6.12.6 `ARCH=arm64` Kernel (Live QEMU Boot)** | **533 / 566 compiled (94.2%)**, **498 / 566 booted live (88.0%)** | 16.8M (37-TU core batch) | 176,149 (37-TU core batch) | 855,617 (37-TU core batch) | 23 MB `Image` (`20,288K` kernel code) | Unmodified upstream Linux 6.12.6 `ARCH=arm64` compiled with `gpucc-metal --target=aarch64-elf -mgeneral-regs-only`: **37/37** core subsystems (`init/main.o`, `kernel/sched/core.o`, `kernel/irq/manage.o`, `mm/page_alloc.o`, `mm/slub.o`, `mm/mmap.o`, `fs/dcache.o`, `fs/namei.o`, `fs/open.o`, `drivers/tty/serial/amba-pl011.o`, `arch/arm64/kernel/{setup,traps}.o`, `lib/vsprintf.o`, etc.) compiled in **67.1 s** warm wall (**183.5 ms** GPU codegen, **3.88 ms** ARM64 lowering, **76.1 ms** ELF64 emit) and booted 37/37 together; full 566-file sweep compiled **533/566** (94.2%), linked **503/566** cleanly, and booted **498/566** (88.0% — `init/` 8/8, `security/` 2/2, `lib/` 128/131, `drivers/` 114/126, `fs/` 82/92, `kernel/` 89/106, `mm/` 42/55, `arch/` 33/46) live together in `qemu-system-aarch64 -M virt -cpu cortex-a57` to `/init` (`GPUCC_METAL_LINUX_6_12_BOOT_OK`, exit 0) |
+| **Upstream Linux 6.12.6 `ARCH=arm64` Kernel (Live QEMU Boot)** | **533 / 566 compiled (94.2%)**, **498 / 566 booted live (88.0%)** | 16.8M (37-TU core batch) | 176,149 (37-TU core batch) | 855,617 (37-TU core batch) | 23 MB `Image` (`20,288K` kernel code) | Unmodified upstream Linux 6.12.6 `ARCH=arm64` compiled with `gpucc-metal --target=aarch64-elf -mgeneral-regs-only`: **37/37** core subsystems (`init/main.o`, `kernel/sched/core.o`, `kernel/irq/manage.o`, `mm/page_alloc.o`, `mm/slub.o`, `mm/mmap.o`, `fs/dcache.o`, `fs/namei.o`, `fs/open.o`, `drivers/tty/serial/amba-pl011.o`, `arch/arm64/kernel/{setup,traps}.o`, `lib/vsprintf.o`, etc.) compiled in **0.843 s** internal / **0.85 s** external warm wall (down from 67.1 s baseline, **79.6x** faster; **173 ms** GPU codegen, **4.0 ms** ARM64 lowering, **69.9 ms** ELF64 emit) with 37/37 SHA-256 parity vs pure GPU and booted 37/37 together; full 566-file sweep compiled **533/566** (94.2%, 530 clean `.o` / 100.7 MB in **9.34 s** across 4 waves on Apple M4), linked **503/566** cleanly, and booted **498/566** (88.0% — `init/` 8/8, `security/` 2/2, `lib/` 128/131, `drivers/` 114/126, `fs/` 82/92, `kernel/` 89/106, `mm/` 42/55, `arch/` 33/46) live together in `qemu-system-aarch64 -M virt -cpu cortex-a57` to `/init` (`GPUCC_METAL_LINUX_6_12_BOOT_OK`, exit 0) |
+
+## Apple M4 UMA hybrid architecture & Linux 6.12.6 benchmark (Tier 1 -> Tier 2C)
+
+On Apple Silicon, the 10-core CPU and 10-core GPU share zero-copy unified
+memory (`MTLResourceStorageModeShared`). `gpucc-metal` exploits this via a
+**single-source-of-truth** design (`metal/msl_host_compat.h`):
+
+- **GPU (Metal)** executes the massively data-parallel stages: PP Pass 0,
+  Lexer (DFA + token emit), Structural Index, Function Codegen (`176k`
+  functions in ~173 ms), ARM64 Lowering (~4 ms), and ELF64/Mach-O Emission
+  (~70 ms).
+- **CPU UMA (10-core ARM64 C++17)** compiles the *exact same*
+  `gpu_pp_pass1.metal`, `gpu_pp_pass2.metal`, and `gpu_decl_pass.metal`
+  sources natively (compile-time `sizeof`/`alignof` `static_assert` parity,
+  zero semantic drift) to run the branch-heavy irregular passes directly over
+  shared `MTLBuffer`s, plus direct `posix_spawn` + CLT `clang -cc1as` for
+  Stage 5b inline-asm merge (eliminating macOS `system()` serialization).
+- **Runtime switches**: `GPUCC_GPU_P1=1`, `GPUCC_GPU_P2=1`, `GPUCC_GPU_DECL=1`
+  force the pure-GPU Metal kernels for differential verification (Test 18 and
+  37/37 Linux `.o` objects are SHA-256 byte-identical across modes);
+  `GPUCC_NO_P2_CACHE=1` disables Pass 2 same-wave chunk deduplication;
+  `GPUCC_CPU_THREADS=N` overrides host worker count.
+
+### Linux 6.12.6 `ARCH=arm64` — 37 core kernel files (Apple M4, 16 GiB RAM)
+
+| Stage / Run | Baseline (`b61c427`) | Tier 1 (`02db7f1`) | Tier 2A (`0526892`) | Tier 2B (`5b2cab0`) | **Tier 2C (Current)** |
+|---|---:|---:|---:|---:|---:|
+| VFS (CPU) | 60.9 ms | 54.8 ms | 55.1 ms | 43.6 ms | **38.1 ms** |
+| PP Pass 0 (GPU) | 26.4 ms | 25.2 ms | 18.8 ms | 27.1 ms | **14.0 ms** |
+| PP Pass 1 | — | 7,453 ms (GPU) | 7,344 ms (GPU) | 15.4 ms (CPU) | **14.9 ms (CPU)** |
+| PP Pass 2 | — | 19,415 ms (GPU) | 2,814 ms (GPU) | 2,841 ms (GPU) | **65.4 ms (CPU)** |
+| Lex + Struct Index (GPU) | — | 43.5 ms | 43.4 ms | 43.5 ms | **45.3 ms** |
+| Decl Pass | 7,524 ms (GPU) | 5,336 ms (GPU) | 5,994 ms (GPU) | 28.8 ms (CPU) | **25.2 ms (CPU)** |
+| Func Codegen (GPU) | 336 ms | 312 ms | 234 ms | 223.6 ms | **225.4 ms** |
+| Host Build + Backend (GPU) | 217 ms | 218 ms | 210 ms | 205.3 ms | **195.1 ms** |
+| Stage 5a/5b Asm | ~1,143 ms | 1,139 ms | 1,144 ms | 1,210.5 ms | **116.2 ms** |
+| **Total warm wall (internal / external)** | **67.065 s** | **34.138 s** | **18.002 s** | **4.769 s** | **0.843 s / 0.85 s** (**79.6x**) |
+
+### Same-machine compiler comparison on Linux 6.12.6 `ARCH=arm64` (Apple M4)
+
+Note: `gpucc-metal` emits direct unoptimized `-O0` codegen (no backend
+optimization passes); Linux kernel headers require `-O1` or `-O2` under Clang
+(`clang -O0` fails `BUILD_BUG_ON` on 15/37 core files).
+
+| Workload | Compiler (Apple M4, external wall) | Wall Time | Output | Throughput |
+|---|---|---:|---|---:|
+| **37 core files** (10.3 MB `.o`) | **`gpucc-metal` Tier 2C** (median / best of 3) | **0.893 s** (best **0.85 s**) | 37 / 37 | **41.4 files/s** |
+| **37 core files** | Native M4 `clang -O2 -j10` (10 cores) | 1.409 s | 37 / 37 | 26.3 files/s |
+| **37 core files** | Docker `aarch64-linux-gnu-gcc -O2 -j10` (10 cores) | 1.951 s | 37 / 37 | 19.0 files/s |
+| **37 core files** | Native M4 `clang -O2 -j1` (1 core) | 6.421 s | 37 / 37 | 5.8 files/s |
+| **530 kernel files** (100.7 MB `.o`) | **`gpucc-metal` Tier 2C** (4 waves × 135 TUs) | **9.339 s** | 530 / 530 | **56.8 files/s** |
+| **530 kernel files** | Native M4 `clang -O1 -j10` (10 cores) | 14.267 s | 531 / 533 | 37.2 files/s |
+| **530 kernel files** | Native M4 `clang -O2 -j10` (10 cores) | 14.581 s | 531 / 533 | 36.4 files/s |
 

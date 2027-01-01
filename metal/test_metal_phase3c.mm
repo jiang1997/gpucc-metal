@@ -2516,10 +2516,10 @@ void kernel_main(void) {
 }
 
 // ============================================================
-// Test 18: CPU UMA (Pass 1 + Decl) vs GPU Pass 1 + GPU Decl parity
+// Test 18: CPU UMA Tier 2C (Pass 1 + Pass 2 + Decl) vs GPU Pass 1+2+Decl parity
 // ============================================================
 static void run_test18_uma_parity() {
-    printf("\n=== Test 18: CPU UMA Pass 1 + Decl vs GPU Pass 1 + Decl parity ===\n");
+    printf("\n=== Test 18: CPU UMA Tier 2C (Pass 1+2+Decl) vs GPU Pass 1+2+Decl parity ===\n");
     int fails_before = g_fail;
     std::string wd = make_work_dir();
     std::string src = std::string(GPUCC_REPO_DIR) + "/tests/c99_torture.c";
@@ -2552,8 +2552,9 @@ static void run_test18_uma_parity() {
         return true;
     };
 
-    // Default CPU UMA mode (CPU Pass 1 + CPU Decl with inline classification).
+    // Default CPU UMA Tier 2C mode (CPU Pass 1 + CPU Pass 2 + CPU Decl).
     unsetenv("GPUCC_GPU_P1");
+    unsetenv("GPUCC_GPU_P2");
     unsetenv("GPUCC_GPU_DECL");
     std::vector<uint8_t> obj_cpu;
     GpuccProfile prof_cpu;
@@ -2561,25 +2562,27 @@ static void run_test18_uma_parity() {
     bool ok_cpu = compile_obj("t18_cpu", obj_cpu, prof_cpu, err_cpu);
     check(ok_cpu, "t18: CPU UMA compile ok: " + err_cpu);
 
-    // GPU fallback mode (GPU Pass 1 + GPU Decl).
+    // GPU fallback mode (GPU Pass 1 + GPU Pass 2 + GPU Decl).
     setenv("GPUCC_GPU_P1", "1", 1);
+    setenv("GPUCC_GPU_P2", "1", 1);
     setenv("GPUCC_GPU_DECL", "1", 1);
     std::vector<uint8_t> obj_gpu;
     GpuccProfile prof_gpu;
     std::string err_gpu;
     bool ok_gpu = compile_obj("t18_gpu", obj_gpu, prof_gpu, err_gpu);
     unsetenv("GPUCC_GPU_P1");
+    unsetenv("GPUCC_GPU_P2");
     unsetenv("GPUCC_GPU_DECL");
-    check(ok_gpu, "t18: GPU P1+Decl compile ok: " + err_gpu);
+    check(ok_gpu, "t18: GPU P1+P2+Decl compile ok: " + err_gpu);
 
     if (ok_cpu && ok_gpu) {
         check(!obj_cpu.empty() && obj_cpu.size() == obj_gpu.size(),
               "t18: object sizes identical (cpu=" + std::to_string(obj_cpu.size()) +
               " gpu=" + std::to_string(obj_gpu.size()) + ")");
-        check(obj_cpu == obj_gpu, "t18: CPU UMA .o byte-identical to GPU P1+Decl .o");
-        printf("  [t18] obj bytes=%zu | CPU p1=%.2fms decl_wall=%.2fms decl_gpu=%.2fms | GPU p1=%.2fms decl_wall=%.2fms decl_gpu=%.2fms\n",
-               obj_cpu.size(), prof_cpu.pp_pass1_ms, prof_cpu.decl_wall_ms, prof_cpu.decl_gpu_ms,
-               prof_gpu.pp_pass1_ms, prof_gpu.decl_wall_ms, prof_gpu.decl_gpu_ms);
+        check(obj_cpu == obj_gpu, "t18: CPU UMA .o byte-identical to GPU P1+P2+Decl .o");
+        printf("  [t18] obj bytes=%zu | CPU p1=%.2fms p2=%.2fms decl_wall=%.2fms | GPU p1=%.2fms p2=%.2fms decl_wall=%.2fms\n",
+               obj_cpu.size(), prof_cpu.pp_pass1_ms, prof_cpu.pp_pass2_ms, prof_cpu.decl_wall_ms,
+               prof_gpu.pp_pass1_ms, prof_gpu.pp_pass2_ms, prof_gpu.decl_wall_ms);
     }
 
     // Link and run both objects natively (must print 39 PASSED, 0 FAILED).
@@ -2598,7 +2601,7 @@ static void run_test18_uma_parity() {
         }
     }
     if (g_fail == fails_before) {
-        printf("  Test 18: PASS (CPU UMA vs GPU Pass 1+Decl byte-identical, 39 PASSED 0 FAILED)\n");
+        printf("  Test 18: PASS (Tier 2C CPU UMA vs GPU Pass 1+2+Decl byte-identical, 39 PASSED 0 FAILED)\n");
     }
 }
 

@@ -1,6 +1,7 @@
 #include "gpu_pp_exec_metal.h"
 #include "gpu_lexer_metal.h"
 #include "cpu_pp_pass1_metal.h"
+#include "cpu_pp_pass2_metal.h"
 #include "metal_primitives.h"
 
 #include <algorithm>
@@ -156,6 +157,7 @@ static uint32_t next_pow2_clamped(uint32_t v, uint32_t lo, uint32_t hi) {
 struct GpuPpExecCacheMetal {
     bool initialized = false;
     bool p1_initialized = false;
+    bool p2_initialized = false;
     id<MTLComputePipelineState> p_p1_skeleton = nil;
     id<MTLComputePipelineState> p_p1_compact = nil;
     id<MTLComputePipelineState> p_p2_expand = nil;
@@ -189,8 +191,10 @@ struct GpuPpExecCacheMetal {
         p1_initialized = true;
     }
 
-    void init() {
-        if (initialized) return;
+    // Lazy GPU Pass 2 pipeline init: default CPU UMA mode never compiles or
+    // loads gpu_pp_pass2.metal on the GPU.
+    void init_p2_gpu() {
+        if (p2_initialized) return;
         id<MTLDevice> dev = metal_device();
         id<MTLLibrary> lib2 = metal_load_library(dev, "gpu_pp_pass2.metal");
         p_p2_expand     = metal_make_pipeline(dev, lib2, "k_pp_expand_chunks");
@@ -198,6 +202,11 @@ struct GpuPpExecCacheMetal {
         p_p2_update_tus = metal_make_pipeline(dev, lib2, "k_pp_update_tus");
         p_p2_validate   = metal_make_pipeline(dev, lib2, "k_pp_validate_followers");
         [lib2 release];
+        p2_initialized = true;
+    }
+
+    void init() {
+        if (initialized) return;
         initialized = true;
     }
 };
@@ -248,7 +257,9 @@ static void run_gpu_preprocessor_impl(
         id<MTLDevice> dev = metal_device();
         MetalVfsParams vp = vfs.params();
         const bool use_gpu_p1 = (getenv("GPUCC_GPU_P1") != nullptr);
+        const bool use_gpu_p2 = (getenv("GPUCC_GPU_P2") != nullptr);
         if (use_gpu_p1) C.init_p1_gpu();
+        if (use_gpu_p2) C.init_p2_gpu();
 
         if (num_tus == 0u) {
             ts.src_size = 0u;
@@ -628,16 +639,14 @@ static void run_gpu_preprocessor_impl(
 
         C.out_len.ensure(dev, ((size_t)total_chunks + 1u) * sizeof(uint32_t));
         C.out_off.ensure(dev, ((size_t)total_chunks + 1u) * sizeof(uint32_t));
+        C.stage_off.ensure(dev, (size_t)total_chunks * sizeof(uint32_t));
         C.out_len.ptr<uint32_t>()[total_chunks] = 0u;
+        uint32_t* out_len_host = C.out_len.ptr<uint32_t>();
+        uint32_t* stage_off_host = C.stage_off.ptr<uint32_t>();
 
         if (total_chunks > 0u) {
             const PpChunk* chp = C.chunks.ptr<PpChunk>();
-            C.stage_off.ensure(dev, (size_t)total_chunks * sizeof(uint32_t));
             C.ctrl.ensure(dev, sizeof(PpExecControl));
-            C.work_ids.ensure(dev, (size_t)total_chunks * sizeof(uint32_t));
-
-            uint32_t* out_len_host = C.out_len.ptr<uint32_t>();
-            uint32_t* stage_off_host = C.stage_off.ptr<uint32_t>();
 
             // Build heavy-first work lists (descending log2(src_len) buckets).
             // Zero-length normal chunks need no GPU work at all.
@@ -755,13 +764,14 @@ static void run_gpu_preprocessor_impl(
                     if (ids.empty()) return ctl;
                     uint32_t work_count = (uint32_t)ids.size();
                     uint32_t p2_workers = std::min<uint32_t>(work_count, workers_cap);
+                    if (!use_gpu_p2) {
+                        p2_workers = std::min<uint32_t>(work_count, cpu_pp_pass2_thread_count(work_count));
+                    }
                     if (p2_workers == 0u) return ctl;
                     PpScratchLayout L2 = build_layout(scale_caps(PP2_BASE_CAPS, scale), cache_active);
                     size_t scratch2 = checked_mul_sz((size_t)p2_workers, (size_t)L2.stride, "pass2 scratch");
                     if ((uint64_t)scratch2 > peak_p2_scratch) peak_p2_scratch = (uint64_t)scratch2;
                     if (p2_workers > max_p2_workers) max_p2_workers = p2_workers;
-                    C.p2_scratch.ensure(dev, scratch2);
-                    memcpy(C.work_ids.raw(), ids.data(), (size_t)work_count * sizeof(uint32_t));
 
                     // Preserve stage_bump/dep_bump across scratch-retry passes so retry
                     // chunks append without clobbering already-staged chunks.
@@ -778,41 +788,73 @@ static void run_gpu_preprocessor_impl(
                     pp.work_count = work_count;
                     pp.p2_workers = p2_workers;
 
-                    id<MTLCommandBuffer> cbx = [metal_queue() commandBuffer];
-                    {
-                        id<MTLComputeCommandEncoder> enc = [cbx computeCommandEncoder];
-                        [enc setComputePipelineState:C.p_p2_expand];
-                        [enc setBuffer:pass2_slab offset:0 atIndex:0];
-                        [enc setBytes:&vp length:sizeof(vp) atIndex:1];
-                        [enc setBuffer:pass0.vmd_defs.buf offset:0 atIndex:2];
-                        [enc setBuffer:pass0.vmd_params.buf offset:0 atIndex:3];
-                        [enc setBuffer:pass0.vmd_text.buf offset:0 atIndex:4];
-                        [enc setBuffer:C.tu_vers.buf offset:0 atIndex:5];
-                        [enc setBuffer:C.tu_htab.buf offset:0 atIndex:6];
-                        [enc setBuffer:C.tu_bloom.buf offset:0 atIndex:7];
-                        [enc setBuffer:C.chunks.buf offset:0 atIndex:8];
-                        [enc setBuffer:C.p2_scratch.buf offset:0 atIndex:9];
-                        [enc setBytes:&L2 length:sizeof(L2) atIndex:10];
-                        [enc setBuffer:C.stage.buf offset:0 atIndex:11];
-                        [enc setBuffer:C.out_len.buf offset:0 atIndex:12];
-                        [enc setBuffer:C.stage_off.buf offset:0 atIndex:13];
-                        [enc setBuffer:C.ctrl.buf offset:0 atIndex:14];
-                        [enc setBytes:&pp length:sizeof(pp) atIndex:15];
-                        [enc setBuffer:C.work_ids.buf offset:0 atIndex:16];
-                        [enc setBuffer:cache_rep_slot_buf offset:0 atIndex:17];
-                        [enc setBuffer:cache_rep_meta_buf offset:0 atIndex:18];
-                        [enc setBuffer:cache_dep_pool_buf offset:0 atIndex:19];
-                        [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(p2_workers, tpg), 1, 1)
-                              threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
-                        [enc endEncoding];
+                    if (use_gpu_p2) {
+                        C.p2_scratch.ensure(dev, scratch2);
+                        C.work_ids.ensure(dev, (size_t)total_chunks * sizeof(uint32_t));
+                        memcpy(C.work_ids.raw(), ids.data(), (size_t)work_count * sizeof(uint32_t));
+
+                        id<MTLCommandBuffer> cbx = [metal_queue() commandBuffer];
+                        {
+                            id<MTLComputeCommandEncoder> enc = [cbx computeCommandEncoder];
+                            [enc setComputePipelineState:C.p_p2_expand];
+                            [enc setBuffer:pass2_slab offset:0 atIndex:0];
+                            [enc setBytes:&vp length:sizeof(vp) atIndex:1];
+                            [enc setBuffer:pass0.vmd_defs.buf offset:0 atIndex:2];
+                            [enc setBuffer:pass0.vmd_params.buf offset:0 atIndex:3];
+                            [enc setBuffer:pass0.vmd_text.buf offset:0 atIndex:4];
+                            [enc setBuffer:C.tu_vers.buf offset:0 atIndex:5];
+                            [enc setBuffer:C.tu_htab.buf offset:0 atIndex:6];
+                            [enc setBuffer:C.tu_bloom.buf offset:0 atIndex:7];
+                            [enc setBuffer:C.chunks.buf offset:0 atIndex:8];
+                            [enc setBuffer:C.p2_scratch.buf offset:0 atIndex:9];
+                            [enc setBytes:&L2 length:sizeof(L2) atIndex:10];
+                            [enc setBuffer:C.stage.buf offset:0 atIndex:11];
+                            [enc setBuffer:C.out_len.buf offset:0 atIndex:12];
+                            [enc setBuffer:C.stage_off.buf offset:0 atIndex:13];
+                            [enc setBuffer:C.ctrl.buf offset:0 atIndex:14];
+                            [enc setBytes:&pp length:sizeof(pp) atIndex:15];
+                            [enc setBuffer:C.work_ids.buf offset:0 atIndex:16];
+                            [enc setBuffer:cache_rep_slot_buf offset:0 atIndex:17];
+                            [enc setBuffer:cache_rep_meta_buf offset:0 atIndex:18];
+                            [enc setBuffer:cache_dep_pool_buf offset:0 atIndex:19];
+                            [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(p2_workers, tpg), 1, 1)
+                                  threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                            [enc endEncoding];
+                        }
+                        double att_ms = metal_commit_wait(cbx);
+                        p2_gpu += att_ms;
+                        ctl = *C.ctrl.ptr<PpExecControl>();
+                        if (getenv("GPUCC_PP_TRACE")) {
+                            fprintf(stderr, "  [p2 pass] mode=GPU outer=%d scale=%u stage_cap=%llu workers=%u work=%u tpg=%u gpu=%.1fms ovf=0x%x bump=%u dep=%u\n",
+                                    outer_attempt, scale, (unsigned long long)stage_cap, p2_workers,
+                                    work_count, tpg, att_ms, ctl.overflow_flags, ctl.stage_bump, ctl.dep_bump);
+                        }
+                        return ctl;
                     }
-                    double att_ms = metal_commit_wait(cbx);
+
+                    // Default CPU UMA path: exact same shared per-item helper
+                    // compiled as native ARM64 C++17 over shared memory.
+                    auto t_cpu0 = std::chrono::high_resolution_clock::now();
+                    cpu_run_pp_pass2_expand_metal(
+                        (const uint8_t*)[pass2_slab contents], vp,
+                        pass0.vmd_defs.ptr<VfsMacroDef>(), pass0.vmd_params.ptr<VfsMacroParam>(),
+                        pass0.vmd_text.ptr<uint8_t>(),
+                        C.tu_vers.ptr<PpMacroVer>(), C.tu_htab.ptr<uint16_t>(),
+                        C.tu_bloom.ptr<uint32_t>(), C.chunks.ptr<PpChunk>(), L2,
+                        C.stage.ptr<uint8_t>(), out_len_host, stage_off_host,
+                        cp, pp, ids.data(),
+                        cache_active ? C.cid_to_rep_slot.ptr<uint32_t>() : out_len_host,
+                        cache_active ? C.rep_meta.ptr<PpRepMeta>() : nullptr,
+                        cache_active ? C.dep_pool.ptr<PpDepRec>() : nullptr);
+                    auto t_cpu1 = std::chrono::high_resolution_clock::now();
+                    double att_ms = std::chrono::duration<double, std::milli>(t_cpu1 - t_cpu0).count();
                     p2_gpu += att_ms;
                     ctl = *C.ctrl.ptr<PpExecControl>();
                     if (getenv("GPUCC_PP_TRACE")) {
-                        fprintf(stderr, "  [p2 pass] outer=%d scale=%u stage_cap=%llu workers=%u work=%u tpg=%u gpu=%.1fms ovf=0x%x bump=%u dep=%u\n",
+                        fprintf(stderr, "  [p2 pass] mode=CPU(%u) outer=%d scale=%u stage_cap=%llu workers=%u work=%u cpu=%.1fms ovf=0x%x bump=%u dep=%u\n",
+                                cpu_pp_pass2_thread_count(work_count),
                                 outer_attempt, scale, (unsigned long long)stage_cap, p2_workers,
-                                work_count, tpg, att_ms, ctl.overflow_flags, ctl.stage_bump, ctl.dep_bump);
+                                work_count, att_ms, ctl.overflow_flags, ctl.stage_bump, ctl.dep_bump);
                     }
                     return ctl;
                 };
@@ -880,12 +922,20 @@ static void run_gpu_preprocessor_impl(
                     }
                 };
 
-                // Pass 2A: normal chunks (<= 12288 bytes) at scale 1, up to 1024 workers.
+                // Default CPU UMA mode starts normal chunks directly at scale 8
+                // (<=10 worker threads -> ~7.7 MiB total scratch, hot in M4 L2),
+                // eliminating the wasted scale=1 -> scale=8 double expansion of
+                // heavy representatives. GPU fallback keeps the original scale=1
+                // pass with 1024 threads.
+                const uint32_t normal_start_scale = use_gpu_p2 ? 1u : 8u;
+                const uint32_t normal_retry_scale = use_gpu_p2 ? 8u : 16u;
+
+                // Pass 2A: normal chunks (<= 12288 bytes).
                 // Retry any overflowed representatives immediately BEFORE Phase 2
                 // validation so their followers can cache-hit instead of re-expanding
-                // heavy macro chunks at scale 8.
+                // heavy macro chunks.
                 if (!normal_ids.empty()) {
-                    PpExecControl ctl = run_expand_pass(normal_ids, 1u, 1024u, 32u,
+                    PpExecControl ctl = run_expand_pass(normal_ids, normal_start_scale, 1024u, 32u,
                                                         !stage_initialized);
                     stage_initialized = true;
                     bool got_err = false, got_stage = false;
@@ -908,10 +958,10 @@ static void run_gpu_preprocessor_impl(
                             fprintf(stderr, "  [retry n] count=%zu src_sum=%u src_max=%u first=%u\n", retry_ids.size(), sumlen, maxlen, retry_ids.empty()?0u:retry_ids[0]);
                         }
                         if (!retry_ids.empty()) {
-                            // Heavy macro-dense chunks in large batches need a wide
-                            // scratch arena; jump straight to scale 8 so they are
-                            // expanded once instead of being recomputed at 2x/4x/8x.
-                            run_retry_list(std::move(retry_ids), 8u);
+                            // Heavy macro-dense chunks need a wider scratch arena;
+                            // jump straight to the retry base scale so they are
+                            // expanded once instead of recomputed at 2x/4x.
+                            run_retry_list(std::move(retry_ids), normal_retry_scale);
                         }
                     }
                 }
@@ -950,27 +1000,40 @@ static void run_gpu_preprocessor_impl(
                     uint32_t nf = (uint32_t)followers.size();
                     PpPassParams vpp;
                     fill_pp(vpp);
-                    id<MTLCommandBuffer> cbv = [metal_queue() commandBuffer];
-                    {
-                        id<MTLComputeCommandEncoder> enc = [cbv computeCommandEncoder];
-                        [enc setComputePipelineState:C.p_p2_validate];
-                        [enc setBuffer:pass0.vmd_defs.buf offset:0 atIndex:0];
-                        [enc setBuffer:C.tu_vers.buf offset:0 atIndex:1];
-                        [enc setBuffer:C.tu_htab.buf offset:0 atIndex:2];
-                        [enc setBuffer:C.tu_bloom.buf offset:0 atIndex:3];
-                        [enc setBuffer:C.chunks.buf offset:0 atIndex:4];
-                        [enc setBuffer:cache_followers_buf offset:0 atIndex:5];
-                        [enc setBuffer:cache_rep_meta_buf offset:0 atIndex:6];
-                        [enc setBuffer:cache_dep_pool_buf offset:0 atIndex:7];
-                        [enc setBuffer:C.out_len.buf offset:0 atIndex:8];
-                        [enc setBuffer:C.stage_off.buf offset:0 atIndex:9];
-                        [enc setBytes:&vpp length:sizeof(vpp) atIndex:10];
-                        [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(nf, 64u), 1, 1)
-                              threadsPerThreadgroup:MTLSizeMake(64u, 1, 1)];
-                        [enc endEncoding];
+                    if (use_gpu_p2) {
+                        id<MTLCommandBuffer> cbv = [metal_queue() commandBuffer];
+                        {
+                            id<MTLComputeCommandEncoder> enc = [cbv computeCommandEncoder];
+                            [enc setComputePipelineState:C.p_p2_validate];
+                            [enc setBuffer:pass0.vmd_defs.buf offset:0 atIndex:0];
+                            [enc setBuffer:C.tu_vers.buf offset:0 atIndex:1];
+                            [enc setBuffer:C.tu_htab.buf offset:0 atIndex:2];
+                            [enc setBuffer:C.tu_bloom.buf offset:0 atIndex:3];
+                            [enc setBuffer:C.chunks.buf offset:0 atIndex:4];
+                            [enc setBuffer:cache_followers_buf offset:0 atIndex:5];
+                            [enc setBuffer:cache_rep_meta_buf offset:0 atIndex:6];
+                            [enc setBuffer:cache_dep_pool_buf offset:0 atIndex:7];
+                            [enc setBuffer:C.out_len.buf offset:0 atIndex:8];
+                            [enc setBuffer:C.stage_off.buf offset:0 atIndex:9];
+                            [enc setBytes:&vpp length:sizeof(vpp) atIndex:10];
+                            [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(nf, 64u), 1, 1)
+                                  threadsPerThreadgroup:MTLSizeMake(64u, 1, 1)];
+                            [enc endEncoding];
+                        }
+                        val_ms = metal_commit_wait(cbv);
+                        p2_gpu += val_ms;
+                    } else {
+                        auto t_val0 = std::chrono::high_resolution_clock::now();
+                        cpu_run_pp_pass2_validate_metal(
+                            pass0.vmd_defs.ptr<VfsMacroDef>(),
+                            C.tu_vers.ptr<PpMacroVer>(), C.tu_htab.ptr<uint16_t>(),
+                            C.tu_bloom.ptr<uint32_t>(), C.chunks.ptr<PpChunk>(),
+                            followers.data(), C.rep_meta.ptr<PpRepMeta>(),
+                            C.dep_pool.ptr<PpDepRec>(), out_len_host, stage_off_host, vpp);
+                        auto t_val1 = std::chrono::high_resolution_clock::now();
+                        val_ms = std::chrono::duration<double, std::milli>(t_val1 - t_val0).count();
+                        p2_gpu += val_ms;
                     }
-                    val_ms = metal_commit_wait(cbv);
-                    p2_gpu += val_ms;
 
                     size_t hits = 0u, misses = 0u;
                     for (const auto& fd : followers) {
@@ -1002,7 +1065,7 @@ static void run_gpu_preprocessor_impl(
                             }
                         }
                         if (!miss_normal.empty()) {
-                            PpExecControl ctl = run_expand_pass(miss_normal, 1u, 1024u, 32u, false);
+                            PpExecControl ctl = run_expand_pass(miss_normal, normal_start_scale, 1024u, 32u, false);
                             bool got_err = false, got_stage = false;
                             check_ctl(ctl, got_err, got_stage);
                             if (got_err) {
@@ -1055,7 +1118,7 @@ static void run_gpu_preprocessor_impl(
                             if (ca.src_len != cb.src_len) return ca.src_len < cb.src_len;
                             return ca.line_start < cb.line_start;
                         });
-                        run_retry_list(std::move(miss_retry_ids), 8u);
+                        run_retry_list(std::move(miss_retry_ids), normal_retry_scale);
                     }
                     dep_used = C.ctrl.ptr<PpExecControl>()->dep_bump;
                     if (getenv("GPUCC_PP_TRACE")) {
@@ -1122,37 +1185,53 @@ static void run_gpu_preprocessor_impl(
         metal_ts_set_source(ts, nullptr, total_pp_bytes);
         ts.src_size = total_pp_bytes;
 
-        id<MTLCommandBuffer> cbg = [metal_queue() commandBuffer];
-        mp.enc_exclusive_sum_u32(cbg, C.out_len.buf, C.out_off.buf, total_chunks + 1u);
-        {
-            id<MTLComputeCommandEncoder> enc = [cbg computeCommandEncoder];
-            // Update per-TU pp_off / pp_len.
-            [enc setComputePipelineState:C.p_p2_update_tus];
-            [enc setBuffer:C.out_off.buf offset:0 atIndex:0];
-            [enc setBuffer:C.tu_chunk_off.buf offset:0 atIndex:1];
-            [enc setBuffer:C.tu_nchunks.buf offset:0 atIndex:2];
-            [enc setBuffer:d_tus offset:0 atIndex:3];
-            [enc setBytes:&num_tus length:sizeof(num_tus) atIndex:4];
-            uint32_t tpg = 64u;
-            [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(num_tus, tpg), 1, 1)
-                  threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
-            // Gather chunk outputs into ts.src_buf.
-            if (total_chunks > 0u) {
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                [enc setComputePipelineState:C.p_p2_gather];
-                [enc setBuffer:C.stage.buf offset:0 atIndex:0];
-                [enc setBuffer:C.stage_off.buf offset:0 atIndex:1];
-                [enc setBuffer:C.out_len.buf offset:0 atIndex:2];
-                [enc setBuffer:C.out_off.buf offset:0 atIndex:3];
-                [enc setBuffer:ts.src_buf offset:0 atIndex:4];
-                [enc setBytes:&total_chunks length:sizeof(total_chunks) atIndex:5];
-                [enc setBuffer:pass2_slab offset:0 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(total_chunks, tpg), 1, 1)
+        if (use_gpu_p2) {
+            id<MTLCommandBuffer> cbg = [metal_queue() commandBuffer];
+            mp.enc_exclusive_sum_u32(cbg, C.out_len.buf, C.out_off.buf, total_chunks + 1u);
+            {
+                id<MTLComputeCommandEncoder> enc = [cbg computeCommandEncoder];
+                // Update per-TU pp_off / pp_len.
+                [enc setComputePipelineState:C.p_p2_update_tus];
+                [enc setBuffer:C.out_off.buf offset:0 atIndex:0];
+                [enc setBuffer:C.tu_chunk_off.buf offset:0 atIndex:1];
+                [enc setBuffer:C.tu_nchunks.buf offset:0 atIndex:2];
+                [enc setBuffer:d_tus offset:0 atIndex:3];
+                [enc setBytes:&num_tus length:sizeof(num_tus) atIndex:4];
+                uint32_t tpg = 64u;
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(num_tus, tpg), 1, 1)
                       threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                // Gather chunk outputs into ts.src_buf.
+                if (total_chunks > 0u) {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:C.p_p2_gather];
+                    [enc setBuffer:C.stage.buf offset:0 atIndex:0];
+                    [enc setBuffer:C.stage_off.buf offset:0 atIndex:1];
+                    [enc setBuffer:C.out_len.buf offset:0 atIndex:2];
+                    [enc setBuffer:C.out_off.buf offset:0 atIndex:3];
+                    [enc setBuffer:ts.src_buf offset:0 atIndex:4];
+                    [enc setBytes:&total_chunks length:sizeof(total_chunks) atIndex:5];
+                    [enc setBuffer:pass2_slab offset:0 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(total_chunks, tpg), 1, 1)
+                          threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                }
+                [enc endEncoding];
             }
-            [enc endEncoding];
+            p2_gpu += metal_commit_wait(cbg);
+        } else {
+            auto t_g0 = std::chrono::high_resolution_clock::now();
+            cpu_run_pp_pass2_gather_metal(
+                total_chunks > 0u ? C.stage.ptr<uint8_t>() : nullptr,
+                stage_off_host,
+                out_len_host, C.out_off.ptr<uint32_t>(),
+                (uint8_t*)[ts.src_buf contents],
+                (const uint8_t*)[pass2_slab contents],
+                total_chunks,
+                C.tu_chunk_off.ptr<uint32_t>(),
+                C.tu_nchunks.ptr<uint32_t>(),
+                (TuDesc*)[d_tus contents], num_tus);
+            auto t_g1 = std::chrono::high_resolution_clock::now();
+            p2_gpu += std::chrono::duration<double, std::milli>(t_g1 - t_g0).count();
         }
-        p2_gpu += metal_commit_wait(cbg);
         out_p2_ms = p2_gpu;
 
         if (out_stats) {

@@ -42,6 +42,19 @@ static std::string gpucc_input_abs(const std::string& p) {
 
 static uint32_t gpucc_max_u32(uint32_t a, uint32_t b) { return (a > b) ? a : b; }
 
+// Parallel stage thread count: uses all hardware cores (no artificial 8-core
+// cap) and honors GPUCC_CPU_THREADS when set.
+static size_t gpucc_stage_threads(size_t work_items) {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 1u;
+    if (const char* env = getenv("GPUCC_CPU_THREADS")) {
+        long v = strtol(env, nullptr, 10);
+        if (v > 0) hw = (unsigned)v;
+    }
+    size_t n = std::min<size_t>(work_items, (size_t)hw);
+    return (n == 0u) ? 1u : n;
+}
+
 // ============================================================
 // Process-lifetime reusable compiler workspace
 // ============================================================
@@ -766,11 +779,7 @@ bool gpucc_compile_metal(
             std::vector<std::string> tu_errs(num_tus);
             std::vector<uint8_t> tu_sec_failed(num_tus, 0u);
             if (!work_tus.empty()) {
-                unsigned hw = std::thread::hardware_concurrency();
-                if (hw == 0u) hw = 1u;
-                if (hw > 8u) hw = 8u;
-                size_t num_threads = std::min<size_t>(work_tus.size(), (size_t)hw);
-                if (num_threads == 0u) num_threads = 1u;
+                size_t num_threads = gpucc_stage_threads(work_tus.size());
                 std::atomic<size_t> next_idx{0};
                 std::vector<std::thread> threads;
                 threads.reserve(num_threads);
@@ -826,11 +835,16 @@ bool gpucc_compile_metal(
             std::vector<uint8_t> tu_asm_failed(num_tus, 0u);
             std::vector<uint8_t> tu_asm_err_kind(num_tus, 0u);
             if (!work_tus.empty()) {
-                unsigned hw = std::thread::hardware_concurrency();
-                if (hw == 0u) hw = 1u;
-                if (hw > 8u) hw = 8u;
-                size_t num_threads = std::min<size_t>(work_tus.size(), (size_t)hw);
-                if (num_threads == 0u) num_threads = 1u;
+                // Schedule heaviest inline-asm TUs first so they start on
+                // worker threads immediately and leave no tail straggler.
+                std::sort(work_tus.begin(), work_tus.end(),
+                          [&](uint32_t a, uint32_t b) {
+                    size_t ca = tu_asm_sites[a].size() + tu_file_asms[a].size();
+                    size_t cb = tu_asm_sites[b].size() + tu_file_asms[b].size();
+                    if (ca != cb) return ca > cb;
+                    return a < b;
+                });
+                size_t num_threads = gpucc_stage_threads(work_tus.size());
                 std::atomic<size_t> next_idx{0};
                 std::vector<std::thread> threads;
                 threads.reserve(num_threads);

@@ -913,10 +913,10 @@ static bool run_test_p2_cache() {
 }
 
 // ============================================================
-// Test 4: CPU UMA Pass 1 vs GPU Pass 1 byte-identical parity
+// Test 4: CPU UMA Pass 1+2 vs GPU Pass 1+2 byte-identical parity
 // ============================================================
 static bool run_test_uma_p1_parity() {
-    printf("\n=== Phase 2B Test 4: CPU UMA Pass 1 vs GPU Pass 1 Parity ===\n");
+    printf("\n=== Phase 2B Test 4: CPU UMA Pass 1+2 vs GPU Pass 1+2 Parity ===\n");
     int fails_before = g_fail;
     char tmpl[] = "/tmp/gpucc_uma_p1_XXXXXX";
     char* base_c = mkdtemp(tmpl);
@@ -982,27 +982,57 @@ static bool run_test_uma_p1_parity() {
         tus.push_back(p);
     }
 
+    // Default CPU UMA Pass 1 + Pass 2 (cache enabled) vs GPU Pass 1 + GPU Pass 2.
     unsetenv("GPUCC_GPU_P1");
+    unsetenv("GPUCC_GPU_P2");
+    unsetenv("GPUCC_NO_P2_CACHE");
     MetalFrontendProfile prof_cpu{};
     std::string pp_cpu;
-    run_differential_case("uma_p1_cpu", tus, {base}, {}, {}, &prof_cpu, &pp_cpu);
+    run_differential_case("uma_p12_cpu", tus, {base}, {}, {}, &prof_cpu, &pp_cpu);
 
     setenv("GPUCC_GPU_P1", "1", 1);
+    setenv("GPUCC_GPU_P2", "1", 1);
     MetalFrontendProfile prof_gpu{};
     std::string pp_gpu;
-    run_differential_case("uma_p1_gpu", tus, {base}, {}, {}, &prof_gpu, &pp_gpu);
-    unsetenv("GPUCC_GPU_P1");
+    run_differential_case("uma_p12_gpu", tus, {base}, {}, {}, &prof_gpu, &pp_gpu);
 
-    printf("  [p1 parity] cpu pp bytes=%zu gpu pp bytes=%zu cpu p1=%.3fms gpu p1=%.3fms\n",
-           pp_cpu.size(), pp_gpu.size(), prof_cpu.pp_pass1_ms, prof_gpu.pp_pass1_ms);
+    // Same comparison with Pass 2 dedup cache disabled.
+    setenv("GPUCC_NO_P2_CACHE", "1", 1);
+    MetalFrontendProfile prof_gpu_nc{};
+    std::string pp_gpu_nc;
+    run_differential_case("uma_p12_gpu_nocache", tus, {base}, {}, {}, &prof_gpu_nc, &pp_gpu_nc);
+
+    unsetenv("GPUCC_GPU_P1");
+    unsetenv("GPUCC_GPU_P2");
+    MetalFrontendProfile prof_cpu_nc{};
+    std::string pp_cpu_nc;
+    run_differential_case("uma_p12_cpu_nocache", tus, {base}, {}, {}, &prof_cpu_nc, &pp_cpu_nc);
+    unsetenv("GPUCC_NO_P2_CACHE");
+
+    printf("  [p1+p2 parity] cpu pp bytes=%zu gpu pp bytes=%zu | cpu p1=%.3fms p2=%.3fms | gpu p1=%.3fms p2=%.3fms\n",
+           pp_cpu.size(), pp_gpu.size(),
+           prof_cpu.pp_pass1_ms, prof_cpu.pp_pass2_ms,
+           prof_gpu.pp_pass1_ms, prof_gpu.pp_pass2_ms);
+    printf("  [p1+p2 parity nocache] cpu pp bytes=%zu gpu pp bytes=%zu | cpu p2=%.3fms gpu p2=%.3fms\n",
+           pp_cpu_nc.size(), pp_gpu_nc.size(),
+           prof_cpu_nc.pp_pass2_ms, prof_gpu_nc.pp_pass2_ms);
     check_cond(!pp_cpu.empty() && pp_cpu.size() == pp_gpu.size(),
                "uma p1 parity: preprocessed sizes match");
     check_cond(pp_cpu == pp_gpu,
-               "uma p1 parity: CPU UMA output byte-identical to GPU Pass 1");
+               "uma p1+p2 parity: CPU UMA output byte-identical to GPU Pass 1+2");
     check_cond(prof_cpu.total_chunks == prof_gpu.total_chunks &&
                prof_cpu.total_pp_bytes == prof_gpu.total_pp_bytes &&
                prof_cpu.total_tokens == prof_gpu.total_tokens,
                "uma p1 parity: chunk/byte/token counts match");
+    check_cond(prof_cpu.p2_followers > 0u,
+               "uma p1+p2 parity: Pass 2 cache active on CPU path");
+    check_cond(!pp_cpu_nc.empty() && pp_cpu_nc == pp_gpu_nc,
+               "uma p1+p2 parity: CPU UMA byte-identical to GPU Pass 1+2 (cache disabled)");
+    check_cond(pp_cpu == pp_cpu_nc,
+               "uma p1+p2 parity: CPU cache-enabled byte-identical to cache-disabled");
+    check_cond(prof_cpu_nc.p2_reps == 0u && prof_cpu_nc.p2_followers == 0u &&
+               prof_gpu_nc.p2_reps == 0u && prof_gpu_nc.p2_followers == 0u,
+               "uma p1+p2 parity: cache skipped when GPUCC_NO_P2_CACHE=1 (both paths)");
 
     rm_rf(base);
     bool pass = (g_fail == fails_before);
