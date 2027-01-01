@@ -2840,6 +2840,792 @@ void kernel_main(void) {
     }
 }
 
+
+// ============================================================
+// Test 20: Linux 6.12.6 KUnit compiler bugfixes
+// ============================================================
+static void run_test20_linux_kunit_bugfixes() {
+    printf("\n=== Test 20: Linux 6.12.6 KUnit Bugfixes (typeof/object_size/i128/enum + 4 compile gaps) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    // ---- Native Mach-O execution of all 5 runtime fixes + compile gaps ----
+    {
+        std::string src = dir + "/t20_reg.c";
+        std::string exe = dir + "/t20_reg";
+        check(write_text(src, R"C(
+#include <stdio.h>
+#include <string.h>
+
+typedef unsigned char u8;
+typedef unsigned long long u64;
+typedef unsigned __int128 u128;
+typedef __int128 i128;
+
+#define GENMASK_INPUT_CHECK(h, l) 0
+#define __GENMASK(h, l) (((~0UL) - (1UL << (l)) + 1) & (~0UL >> (64 - 1 - (h))))
+#define GENMASK(h, l) (GENMASK_INPUT_CHECK(h, l) + __GENMASK(h, l))
+#define __GENMASK_ULL(h, l) (((~0ULL) - (1ULL << (l)) + 1) & (~0ULL >> (64 - 1 - (h))))
+#define GENMASK_ULL(h, l) (GENMASK_INPUT_CHECK(h, l) + __GENMASK_ULL(h, l))
+#define __GENMASK_U128(h, l) ((((unsigned __int128)1) << (h)) << 1) - (((unsigned __int128)1) << (l))
+#define GENMASK_U128(h, l) (GENMASK_INPUT_CHECK(h, l) + __GENMASK_U128(h, l))
+
+#define __aligned(x) __attribute__((aligned(x)))
+#define PRAGMA_STMT _Pragma("GCC diagnostic push"); _Pragma("GCC diagnostic pop");
+PRAGMA_STMT
+
+struct TS { int m; int x; };
+struct Wrap { unsigned long c1; unsigned char arr[8]; unsigned long c2; };
+
+enum unsigned_enum { UNSIGNED_ENUM_ZERO = 0, UNSIGNED_ENUM_ONE = 1, UNSIGNED_ENUM_MAX = 0xffffffffU };
+enum signed_enum { SIGNED_ENUM_NEG = -1, SIGNED_ENUM_ZERO = 0 };
+enum big_unsigned_enum { BIG_U = 0x100000000ULL };
+enum big_signed_enum { BIG_S = -2147483649LL };
+enum string_size_units { STRING_UNITS_2, STRING_UNITS_10 };
+
+static int typeof_tests(void) {
+  typeof(GENMASK(31, 0)) g = GENMASK(31, 0);
+  typeof(GENMASK_ULL(39, 21)) h = GENMASK_ULL(39, 21);
+  struct TS s;
+  s.m = 7; s.x = 0;
+  typeof(({ typeof(&s.m) p = &s.m; p ? ({ void *m = p; (struct TS *)((char *)m - __builtin_offsetof(struct TS, m)); }) : ((void *)0); })) q = &s;
+  return sizeof(g) == 8 && (u64)g == 0xffffffffULL &&
+         sizeof(h) == 8 && (u64)h == 0x000000ffffe00000ULL &&
+         sizeof(q) == 8 && q == &s && (unsigned long)q > 0xffffffffUL;
+}
+
+static int object_size_tests(void) {
+  char dest[8];
+  char arr[10];
+  struct Wrap wrap;
+  int a = (int)__builtin_object_size(dest, 1);
+  int b = (int)__builtin_object_size(wrap.arr, 1);
+  int c = (int)__builtin_object_size(wrap.arr, 0);
+  int d = (int)__builtin_object_size(&arr[2], 1);
+  int e = (int)__builtin_object_size(arr + 2, 1);
+  int f = (int)__builtin_object_size(&wrap.arr[2], 1);
+  int g = (int)__builtin_object_size(wrap.arr + 2, 1);
+  int h = (int)__builtin_object_size("hello", 1);
+  int i = __builtin_constant_p(__builtin_object_size(dest, 1));
+  const unsigned long clen = __builtin_object_size(dest, 1);
+  int j = __builtin_constant_p(clen);
+  int k = (int)__builtin_dynamic_object_size(dest, 1);
+  return a == 8 && b == 8 && c == 16 && d == 8 && e == 8 && f == 6 && g == 6 &&
+         h == 6 && i == 1 && clen == 8 && j == 1 && k == 8;
+}
+
+static u64 accumulate(u64 sum, u64 data) {
+  u128 tmp = (u128)sum + data;
+  return (u64)(tmp + (tmp >> 64));
+}
+static u128 fold_u128(u128 a) { return a + ((a >> 64) | (a << 64)); }
+static u128 mul_u128(u128 a, u128 b) { return a * b; }
+static u128 add_u128(u128 a, u128 b) { return a + b; }
+static u128 sub_u128(u128 a, u128 b) { return a - b; }
+static u128 shl_u128(u128 a, int s) { return a << s; }
+static u128 shr_u128(u128 a, int s) { return a >> s; }
+static i128 sshr_i128(i128 a, int s) { return a >> s; }
+static int cmp_u128(u128 a, u128 b) {
+  return (a < b) + (a <= b) * 2 + (a > b) * 4 + (a >= b) * 8 + (a == b) * 16 + (a != b) * 32;
+}
+static u128 many_args(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7,
+                      u128 x, u128 y) {
+  return x + y + a0 + a7 + (u128)a1 + (u128)a2 + (u128)a3 + (u128)a4 + (u128)a5 + (u128)a6;
+}
+static u128 odd_pair(u64 a, u128 x) { return x + (u128)a; }
+
+static int int128_tests(void) {
+  u64 acc = accumulate(0xffffffffffffffffULL, 1ULL);
+  u128 g64 = GENMASK_U128(64, 0);
+  u128 g126 = GENMASK_U128(127, 126);
+  u128 g127 = GENMASK_U128(127, 0);
+  u128 in = ((u128)0x123456789abcdef0ULL << 64) | 0x0fedcba987654321ULL;
+  u128 fd = fold_u128(in);
+  u128 ma = ((u128)0x123456789abcdef0ULL << 64) | 0xfedcba9876543210ULL;
+  u128 mb = ((u128)0x0f0f0f0f0f0f0f0fULL << 64) | 0x1111222233334444ULL;
+  u128 mp = mul_u128(ma, mb);
+  u128 sh1 = shl_u128(((u128)1 << 64) | 3, 70);
+  u128 sh2 = shr_u128(((u128)0x8000000000000000ULL << 64) | 5, 65);
+  i128 ss = sshr_i128(-((i128)1 << 100), 65);
+  u128 ad = add_u128(~(u128)0, 2);
+  u128 sb = sub_u128(0, 1);
+  u128 many = many_args(1, 2, 3, 4, 5, 6, 7, 8,
+                        ((u128)0x1111111111111111ULL << 64) | 0x2222222222222222ULL,
+                        ((u128)0x3333333333333333ULL << 64) | 0x4444444444444444ULL);
+  u128 odd = odd_pair(0x55, ((u128)0x6666666666666666ULL << 64) | 0x7777777777777777ULL);
+  int c1 = cmp_u128(1, 2);
+  int c2 = cmp_u128(((u128)1 << 64), 2);
+  int c3 = cmp_u128(2, ((u128)1 << 64));
+  int c4 = cmp_u128(7, 7);
+  return acc == 1 &&
+         (u64)g64 == 0xffffffffffffffffULL && (u64)(g64 >> 64) == 1ULL &&
+         (u64)(g126 >> 126) == 3ULL &&
+         (u64)g127 == 0xffffffffffffffffULL && (u64)(g127 >> 64) == 0xffffffffffffffffULL &&
+         (u64)(fd >> 64) == 0x2222222222222211ULL && (u64)fd == 0x2222222222222211ULL &&
+         (u64)(mp >> 64) == 0xe7e242c11d0e54adULL && (u64)mp == 0x29092eccf4d98c40ULL &&
+         (u64)(sh1 >> 70) == 3ULL &&
+         (u64)sh2 == 0x4000000000000000ULL &&
+         ((u64)((u128)ss >> 64) == 0xffffffffffffffffULL && (u64)ss == 0xfffffff800000000ULL) &&
+         (u64)ad == 1ULL && (u64)(ad >> 64) == 0ULL &&
+         (u64)sb == 0xffffffffffffffffULL && (u64)(sb >> 64) == 0xffffffffffffffffULL &&
+         (u64)(many >> 64) == 0x4444444444444444ULL &&
+         (u64)many == 0x666666666666668aULL &&
+         (u64)(odd >> 64) == 0x6666666666666666ULL && (u64)odd == 0x7777777777777777ULL + 0x55ULL &&
+         c1 == 35 && c2 == 44 && c3 == 35 && c4 == 26;
+}
+
+static int enum_tests(void) {
+  int a = ((enum unsigned_enum)(-1)) < (enum unsigned_enum)1;
+  int b = ((enum signed_enum)(-1)) < (enum signed_enum)1;
+  int c = ((enum big_unsigned_enum)(-1)) < (enum big_unsigned_enum)1;
+  int d = ((enum big_signed_enum)(-1)) < (enum big_signed_enum)1;
+  return a == 0 && b == 1 && c == 0 && d == 1 &&
+         sizeof(enum unsigned_enum) == 4 && sizeof(enum signed_enum) == 4 &&
+         sizeof(enum big_unsigned_enum) == 8 && sizeof(enum big_signed_enum) == 8;
+}
+
+static int compile_gap_tests(void) {
+  u8 in[64] __aligned(16);
+  in[0] = 3;
+  if (in[0] != 3 || (((unsigned long)&in[0]) & 15UL) != 0UL) return 0;
+  struct { enum string_size_units units; const char *cut; } tests[] = {
+    { STRING_UNITS_10, "B" },
+    { STRING_UNITS_2, "K" },
+  };
+  if (tests[0].units != STRING_UNITS_10 || tests[0].cut[0] != 'B' ||
+      tests[1].units != STRING_UNITS_2 || tests[1].cut[0] != 'K') return 0;
+  PRAGMA_STMT
+  int x = 1;
+  PRAGMA_STMT
+  return x == 1;
+}
+
+int main(void) {
+  int f = 0;
+  if (!typeof_tests()) f++;
+  if (!object_size_tests()) f++;
+  if (!int128_tests()) f++;
+  if (!enum_tests()) f++;
+  if (!compile_gap_tests()) f++;
+  printf("TEST20 fails=%d\n", f);
+  return f != 0;
+}
+)C"), "t20: write native regression source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t20: native compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t20: native run exit 0: " + run.output);
+            check(run.output.find("TEST20 fails=0") != std::string::npos,
+                  "t20: native run output TEST20 fails=0: " + run.output);
+        }
+    }
+
+    // ---- >4096 labels (CG_OVF_LABELS / lib/overflow_kunit.c) ----
+    {
+        std::string src = dir + "/t20_labels.c";
+        std::string exe = dir + "/t20_labels";
+        std::string body =
+            "extern int printf(const char*, ...);\n"
+            "static int many(int y) { int x = 0;\n";
+        for (int i = 0; i < 2500; i++) {
+            body += "if (x == y + " + std::to_string(i) + ") x++;\n";
+        }
+        body += "return x; }\n"
+                "int main(void) { int v = many(3); printf(\"labels=%d\\n\", v); return v != 0; }\n";
+        check(write_text(src, body), "t20: write >4096-label source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t20: >4096-label native compile ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0 && run.output.find("labels=0") != std::string::npos,
+                  "t20: >4096-label native run: " + run.output);
+        }
+        std::string lbl_o = dir + "/t20_labels_elf64.o";
+        CmdResult lelf = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -mgeneral-regs-only -c " +
+                                 sh_quote(src) + " -o " + sh_quote(lbl_o) + " 2>&1");
+        check(lelf.exit_code == 0, "t20: >4096-label ELF64 compile ok: " + lelf.output);
+    }
+
+    // ---- ELF64 compile check + optional QEMU runtime of all fixes ----
+    {
+        std::string k_c = dir + "/t20_elf64.c";
+        std::string k_o = dir + "/t20_elf64.o";
+        check(write_text(k_c, R"C(
+typedef unsigned int uint32_t;
+typedef unsigned char uint8_t;
+typedef unsigned long long u64;
+typedef unsigned __int128 u128;
+typedef __int128 i128;
+typedef unsigned char u8;
+#define UART0 ((volatile uint32_t *)0x09000000UL)
+static void kputs(const char *s) { while (*s) *UART0 = (uint32_t)(uint8_t)*s++; }
+
+#define GENMASK_INPUT_CHECK(h, l) 0
+#define __GENMASK(h, l) (((~0UL) - (1UL << (l)) + 1) & (~0UL >> (64 - 1 - (h))))
+#define GENMASK(h, l) (GENMASK_INPUT_CHECK(h, l) + __GENMASK(h, l))
+#define __GENMASK_ULL(h, l) (((~0ULL) - (1ULL << (l)) + 1) & (~0ULL >> (64 - 1 - (h))))
+#define GENMASK_ULL(h, l) (GENMASK_INPUT_CHECK(h, l) + __GENMASK_ULL(h, l))
+#define __GENMASK_U128(h, l) ((((unsigned __int128)1) << (h)) << 1) - (((unsigned __int128)1) << (l))
+#define GENMASK_U128(h, l) (GENMASK_INPUT_CHECK(h, l) + __GENMASK_U128(h, l))
+#define __aligned(x) __attribute__((aligned(x)))
+#define PRAGMA_STMT _Pragma("GCC diagnostic push"); _Pragma("GCC diagnostic pop");
+PRAGMA_STMT
+
+struct TS { int m; int x; };
+struct Wrap { unsigned long c1; unsigned char arr[8]; unsigned long c2; };
+enum unsigned_enum { UNSIGNED_ENUM_ZERO = 0, UNSIGNED_ENUM_ONE = 1 };
+enum signed_enum { SIGNED_ENUM_NEG = -1, SIGNED_ENUM_ZERO = 0 };
+enum string_size_units { STRING_UNITS_2, STRING_UNITS_10 };
+
+static u64 accumulate(u64 sum, u64 data) { u128 tmp = (u128)sum + data; return (u64)(tmp + (tmp >> 64)); }
+static u128 fold_u128(u128 a) { return a + ((a >> 64) | (a << 64)); }
+static u128 mul_u128(u128 a, u128 b) { return a * b; }
+static u128 shl_u128(u128 a, int s) { return a << s; }
+static u128 shr_u128(u128 a, int s) { return a >> s; }
+static i128 sshr_i128(i128 a, int s) { return a >> s; }
+static int cmpu(u128 a, u128 b) { return (a < b) + (a <= b)*2 + (a > b)*4 + (a >= b)*8 + (a == b)*16 + (a != b)*32; }
+static u128 many_args(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u128 x, u128 y) {
+  return x + y + a0 + a7 + (u128)a1 + (u128)a2 + (u128)a3 + (u128)a4 + (u128)a5 + (u128)a6;
+}
+static u128 odd_pair(u64 a, u128 x) { return x + (u128)a; }
+
+static int tests(void) {
+  int fails = 0;
+  typeof(GENMASK(31, 0)) g = GENMASK(31, 0);
+  typeof(GENMASK_ULL(39, 21)) h = GENMASK_ULL(39, 21);
+  struct TS s; s.m = 7; s.x = 0;
+  typeof(({ typeof(&s.m) p = &s.m; p ? ({ void *m = p; (struct TS *)((char *)m - __builtin_offsetof(struct TS, m)); }) : ((void *)0); })) q = &s;
+  if (!(sizeof(g) == 8 && (u64)g == 0xffffffffULL && sizeof(h) == 8 &&
+        (u64)h == 0x000000ffffe00000ULL && q == &s)) fails++;
+  char dest[8]; char arr[10]; struct Wrap wrap;
+  if ((int)__builtin_object_size(dest, 1) != 8) fails++;
+  if ((int)__builtin_object_size(wrap.arr, 1) != 8) fails++;
+  if ((int)__builtin_object_size(wrap.arr, 0) != 16) fails++;
+  if ((int)__builtin_object_size(&arr[2], 1) != 8) fails++;
+  if ((int)__builtin_object_size(&wrap.arr[2], 1) != 6) fails++;
+  if ((int)__builtin_object_size("hello", 1) != 6) fails++;
+  if (__builtin_constant_p(__builtin_object_size(dest, 1)) != 1) fails++;
+  const unsigned long clen = __builtin_object_size(dest, 1);
+  if (clen != 8 || __builtin_constant_p(clen) != 1) fails++;
+  if (accumulate(0xffffffffffffffffULL, 1ULL) != 1) fails++;
+  u128 g64 = GENMASK_U128(64, 0);
+  if (!((u64)g64 == 0xffffffffffffffffULL && (u64)(g64 >> 64) == 1ULL)) fails++;
+  if ((u64)(GENMASK_U128(127, 126) >> 126) != 3ULL) fails++;
+  u128 fd = fold_u128(((u128)0x123456789abcdef0ULL << 64) | 0x0fedcba987654321ULL);
+  if (!((u64)(fd >> 64) == 0x2222222222222211ULL && (u64)fd == 0x2222222222222211ULL)) fails++;
+  u128 mp = mul_u128(((u128)0x123456789abcdef0ULL << 64) | 0xfedcba9876543210ULL,
+                     ((u128)0x0f0f0f0f0f0f0f0fULL << 64) | 0x1111222233334444ULL);
+  if (!((u64)(mp >> 64) == 0xe7e242c11d0e54adULL && (u64)mp == 0x29092eccf4d98c40ULL)) fails++;
+  if ((u64)(shl_u128(((u128)1 << 64) | 3, 70) >> 70) != 3ULL) fails++;
+  if ((u64)shr_u128(((u128)0x8000000000000000ULL << 64) | 5, 65) != 0x4000000000000000ULL) fails++;
+  i128 ss = sshr_i128(-((i128)1 << 100), 65);
+  if (!((u64)((u128)ss >> 64) == 0xffffffffffffffffULL && (u64)ss == 0xfffffff800000000ULL)) fails++;
+  u128 many = many_args(1,2,3,4,5,6,7,8, ((u128)0x1111111111111111ULL << 64) | 0x2222222222222222ULL,
+                        ((u128)0x3333333333333333ULL << 64) | 0x4444444444444444ULL);
+  if (!((u64)(many >> 64) == 0x4444444444444444ULL && (u64)many == 0x666666666666668aULL)) fails++;
+  u128 odd = odd_pair(0x55, ((u128)0x6666666666666666ULL << 64) | 0x7777777777777777ULL);
+  if (!((u64)(odd >> 64) == 0x6666666666666666ULL && (u64)odd == 0x77777777777777ccULL)) fails++;
+  if (cmpu(1, 2) != 35 || cmpu(((u128)1 << 64), 2) != 44 ||
+      cmpu(2, ((u128)1 << 64)) != 35 || cmpu(7, 7) != 26) fails++;
+  if (((enum unsigned_enum)(-1)) < (enum unsigned_enum)1) fails++;
+  if (!(((enum signed_enum)(-1)) < (enum signed_enum)1)) fails++;
+  u8 in[64] __aligned(16);
+  in[0] = 3;
+  if (in[0] != 3 || (((unsigned long)&in[0]) & 15UL) != 0UL) fails++;
+  struct { enum string_size_units units; const char *cut; } cases[] = {
+    { STRING_UNITS_10, "B" }, { STRING_UNITS_2, "K" }
+  };
+  if (cases[0].units != STRING_UNITS_10 || cases[0].cut[0] != 'B' ||
+      cases[1].units != STRING_UNITS_2 || cases[1].cut[0] != 'K') fails++;
+  PRAGMA_STMT
+  int x = 1;
+  PRAGMA_STMT
+  if (x != 1) fails++;
+  return fails;
+}
+void kernel_main(void) {
+  int f = tests();
+  if (f == 0) kputs("ELF64_TEST20_OK\n");
+  else kputs("ELF64_TEST20_FAIL\n");
+  u64 psci_off = 0x84000008ULL;
+  asm volatile("mov x0, %0\n\thvc #0" : : "r"(psci_off) : "x0", "memory");
+}
+)C"), "t20: write ELF64 regression source");
+        CmdResult kc = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -mgeneral-regs-only -c " +
+                               sh_quote(k_c) + " -o " + sh_quote(k_o) + " 2>&1");
+        check(kc.exit_code == 0, "t20: ELF64 compile ok: " + kc.output);
+        if (kc.exit_code == 0) {
+            CmdResult fi = run_cmd("file " + sh_quote(k_o) + " 2>&1");
+            check(fi.output.find("ELF 64-bit LSB relocatable, ARM aarch64") != std::string::npos,
+                  "t20: ELF64 AArch64 object verified: " + fi.output);
+            bool have_qemu = (access("/opt/homebrew/bin/qemu-system-aarch64", X_OK) == 0 &&
+                              access("/opt/homebrew/bin/aarch64-elf-ld", X_OK) == 0 &&
+                              access("/opt/homebrew/bin/aarch64-elf-as", X_OK) == 0);
+            if (have_qemu) {
+                std::string boot_s = dir + "/t20_boot.S";
+                std::string boot_o = dir + "/t20_boot.o";
+                std::string ld_s = dir + "/t20_link.ld";
+                std::string elfout = dir + "/t20.elf";
+                check(write_text(boot_s,
+                    ".section .text.boot, \"ax\"\n.globl _start\n_start:\n"
+                    "  adrp x0, _stack_top\n  add x0, x0, :lo12:_stack_top\n  mov sp, x0\n"
+                    "  bl kernel_main\n1: wfi\n  b 1b\n"), "t20: write boot.S");
+                check(write_text(ld_s,
+                    "ENTRY(_start)\nSECTIONS {\n  . = 0x40080000;\n"
+                    "  .text : { *(.text.boot) *(.text*) }\n"
+                    "  .rodata : ALIGN(16) { *(.rodata*) }\n"
+                    "  .data : ALIGN(16) { *(.data*) }\n"
+                    "  .bss : ALIGN(16) { *(.bss*) *(COMMON) }\n"
+                    "  . = ALIGN(16); . += 65536; _stack_top = .;\n}\n"), "t20: write linker.ld");
+                CmdResult asr = run_cmd("/opt/homebrew/bin/aarch64-elf-as " + sh_quote(boot_s) +
+                                        " -o " + sh_quote(boot_o) + " 2>&1");
+                check(asr.exit_code == 0, "t20: assemble boot.S: " + asr.output);
+                CmdResult ldr = run_cmd("/opt/homebrew/bin/aarch64-elf-ld -T " + sh_quote(ld_s) + " " +
+                                        sh_quote(boot_o) + " " + sh_quote(k_o) + " -o " + sh_quote(elfout) + " 2>&1");
+                check(ldr.exit_code == 0, "t20: link ELF64 kernel: " + ldr.output);
+                if (ldr.exit_code == 0) {
+                    CmdResult qr = run_cmd("/opt/homebrew/bin/qemu-system-aarch64 -M virt -cpu cortex-a72 -m 128M -nographic -kernel " +
+                                           sh_quote(elfout) + " 2>&1");
+                    check(qr.exit_code == 0, "t20: QEMU exit 0: " + qr.output);
+                    check(qr.output.find("ELF64_TEST20_OK") != std::string::npos,
+                          "t20: QEMU ELF64 runtime output ELF64_TEST20_OK: " + qr.output);
+                }
+            }
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 20: PASS (typeof/object_size/i128/enum + 4 compile gaps, native Mach-O + ELF64)\n");
+    }
+}
+
+// Test 21: Kernel HASH_BITS(ARRAY_SIZE(member-array)) folding, end to end.
+// Boot-breaker context: workqueue.c find_worker_executing_work() crashed in
+// QEMU because sizeof((pool->busy_hash)[0]) folded to sizeof(*pool) instead
+// of the element size, so kernel ilog2(ARRAY_SIZE(...)) collapsed to 0 and
+// hash_for_each_possible() indexed the 64-entry busy_hash with a raw 64-bit
+// hash (find_worker_executing_work+0x204 wild load). Fixes are locked here:
+// native Mach-O execution asserts the full kernel macro chain, and local
+// array-size declarations force compile-time folding at the same sites.
+static void run_test21_member_array_fold_e2e() {
+    printf("\n=== Test 21: Member-Array ARRAY_SIZE/HASH_BITS Folding (E2E) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    {
+        std::string src = dir + "/t21_fold.c";
+        std::string exe = dir + "/t21_fold";
+        check(write_text(src, R"C(
+#include <stddef.h>
+#include <stdio.h>
+
+struct hlist_nulls_head { void *next; };
+struct worker_pool { int pad; struct hlist_nulls_head busy_hash[64]; };
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+/* kernel include/linux/log2.h ilog2(), constant path verbatim */
+#define ilog2(n)                                              \
+    (__builtin_constant_p(n) ? ((n) < 2 ? 0 : 63 - __builtin_clzll(n)) \
+      : ((sizeof(n) <= 4) ? 31 - __builtin_clz((unsigned)(n))     \
+                          : 63 - __builtin_clzll((unsigned long)(n))))
+
+#define HASH_SIZE(name) (ARRAY_SIZE(name))
+#define HASH_BITS(name) ilog2(HASH_SIZE(name))
+/* kernel include/linux/hash.h hash_min() */
+#define hash_min(val, bits) \
+    (sizeof(val) <= 4 ? hash_32((unsigned)(val), bits) : hash_long(val, bits))
+static unsigned hash_32(unsigned v, unsigned bits) {
+    return (unsigned)((v * 0x61c88647U) >> (32 - bits));
+}
+static unsigned long hash_long(unsigned long v, unsigned bits) {
+    return (v * 0x9e37fffffffc4efdUL) >> (64 - bits);
+}
+
+int main(void) {
+    struct worker_pool pool, *poolp = &pool;
+    unsigned long key = 0xffff0000abcd1234UL;
+
+    /* compile-time guards: same sites that mis-folded before the fix */
+    int z1[(sizeof((poolp->busy_hash)[0]) == 8) ? 1 : -1];
+    int z2[(sizeof((pool.busy_hash)[0]) == 8) ? 1 : -1];
+    int z3[(HASH_SIZE(poolp->busy_hash) == 64) ? 1 : -1];
+    int z4[(HASH_BITS(poolp->busy_hash) == 6) ? 1 : -1];
+    int z5[(sizeof(poolp->busy_hash)/sizeof((poolp->busy_hash)[0]) < 2) ? -1 : 1];
+    (void)z1; (void)z2; (void)z3; (void)z4; (void)z5;
+
+    unsigned bkt_dot   = (unsigned)hash_min(key, HASH_BITS(pool.busy_hash));
+    unsigned bkt_arrow = (unsigned)hash_min(key, HASH_BITS(poolp->busy_hash));
+    size_t ratio = HASH_SIZE(poolp->busy_hash);
+    int bits = (int)HASH_BITS(poolp->busy_hash);
+    int den = (int)sizeof((poolp->busy_hash)[0]);
+    printf("den=%d ratio=%zu HASH_BITS=%d dot=%u arrow=%u\n",
+           den, ratio, bits, bkt_dot, bkt_arrow);
+
+    int fails = 0;
+    if (den != 8) fails++;
+    if (ratio != 64) fails++;
+    if (bits != 6) fails++;
+    if (bkt_dot >= 64 || bkt_arrow >= 64) fails++;
+    if (bkt_dot != bkt_arrow) fails++;
+    printf("FOLD_E2E fails=%d\n", fails);
+    return fails != 0;
+}
+)C"), "t21: write source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t21: compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t21: native run exit 0: " + run.output);
+            check(run.output.find("den=8 ratio=64 HASH_BITS=6") != std::string::npos,
+                  "t21: fold values den=8 ratio=64 HASH_BITS=6: " + run.output);
+            check(run.output.find("FOLD_E2E fails=0") != std::string::npos,
+                  "t21: FOLD_E2E fails=0: " + run.output);
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 21: PASS (member-array ARRAY_SIZE/HASH_BITS folding, native Mach-O)\n");
+    }
+}
+
+// Test 22: typeof() paren-chain pointer-load width (E2E).
+// Boot-breaker context: workqueue.c list_for_each_entry_rcu() -> READ_ONCE()
+// expands to *(const volatile typeof(x) *)&(x) with x = (head)->next where
+// head = &(wq)->pwqs. Before the fix the func-codegen typeof evaluator
+// mistyped the chain as int (no '(' primary branch after '&' in its inner
+// walk), so the load emitted a 32-bit ldrsw, truncating the list_head
+// pointer: kernel init died in wq_adjust_max_active walking wq->pwqs.
+// The E2E below runs the exact shape at runtime on the host and fails if
+// any pointer comes back truncated.
+static void run_test22_typeof_paren_chain_e2e() {
+    printf("\n=== Test 22: typeof Paren-Chain Pointer-Load Width (E2E) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    {
+        std::string src = dir + "/t22_typeof.c";
+        std::string exe = dir + "/t22_typeof";
+        check(write_text(src, R"C(
+#include <stddef.h>
+#include <stdio.h>
+
+struct list_head { struct list_head *next, *prev; };
+struct wq { int pad[4]; struct list_head pwqs; };
+struct node { struct list_head pwqs_node; int id; };
+
+/* Nested paren group: (&(p)->thread_info)->cpu -- the task_cpu() /
+   WRITE_ONCE(task_thread_info(p)->cpu, cpu) shape from kernel/sched/core.c.
+   The typeof() paren-chain walker must pop a descended group when it reaches
+   the group's ')', otherwise the trailing '->cpu' is resolved against the
+   outer struct pointer and typeof() yields struct task (32B): WRITE_ONCE()
+   then becomes a bogus sizeof(struct task) byte copy. */
+struct ti { unsigned long flags; unsigned long pc; unsigned int cpu; unsigned int pad2; };
+struct task { struct ti thread_info; int other; };
+#define WRITE_ONCE(x, val) do { *(volatile typeof(x) *)&(x) = (val); } while (0)
+#define task_thread_info(p) (&(p)->thread_info)
+static void set_cpu(struct task *p, unsigned int cpu) {
+    WRITE_ONCE(task_thread_info(p)->cpu, cpu);
+}
+static int nested_size(struct task *p) {
+    int z1[(sizeof(typeof((&(p)->thread_info)->cpu)) == 4) ? 1 : -1];
+    int z2[(sizeof(typeof((&(p)->thread_info))) == 8) ? 1 : -1];
+    (void)z1; (void)z2;
+    return (int)sizeof(typeof((&(p)->thread_info)->cpu));
+}
+
+/* Parenthesized member-chain lvalue: (head)->next with head = &(wq)->pwqs,
+   the READ_ONCE()/list_for_each_entry_rcu() argument shape that mistyped as
+   int before the fix (32-bit ldrsw truncated list_head pointers; kernel
+   init died in wq_adjust_max_active). Three load shapes are exercised
+   through function-call boundaries, mirroring how the kernel consumes the
+   value (list_entry_rcu assigns READ_ONCE()'s result to __mptr first):
+   1. plain postfix chain;
+   2. explicit-cast deref *(T **)&(chain);
+   3. const-volatile typeof() cast over a flat chain (READ_ONCE's inner form).
+   NOTE: bare typeof(paren-chain)-cast derefs used directly as initializers
+   still have known defects (dropped deref / error_code=3 crashes); the
+   kernel tree compiles these constructs through its statement-expression
+   READ_ONCE macro and is verified separately. */
+static struct list_head *ro_plain(struct wq *wq) {
+    return (&(wq)->pwqs)->next;
+}
+static struct list_head *ro_cast(struct wq *wq) {
+    return *(struct list_head **)&((&(wq)->pwqs)->next);
+}
+static struct list_head *ro_vol(struct wq *wq) {
+    return *(const volatile typeof(&wq->pwqs.next) *)&wq->pwqs.next;
+}
+int main(void) {
+    struct wq wq; struct node n1, n2;
+    wq.pwqs.next = &n1.pwqs_node;
+    wq.pwqs.prev = &n1.pwqs_node;
+    n1.pwqs_node.next = &n2.pwqs_node;
+    n1.pwqs_node.prev = &wq.pwqs;
+    n1.id = 11;
+    n2.pwqs_node.next = &wq.pwqs;
+    n2.pwqs_node.prev = &n1.pwqs_node;
+    n2.id = 22;
+    int fails = 0;
+    struct list_head *n = ro_plain(&wq);
+    if (n != &n1.pwqs_node) fails++;
+    n = ro_cast(&wq);
+    if (n != &n1.pwqs_node) fails++;
+    n = ro_vol(&wq);
+    if (n != &n1.pwqs_node) fails++;
+    int sum = 0;
+    for (n = ro_cast(&wq); n != &wq.pwqs; n = n->next) {
+        struct node *e = (struct node *)((char *)n - offsetof(struct node, pwqs_node));
+        sum += e->id;
+    }
+    if (sum != 33) fails++;
+    printf("TYPEOF_E2E fails=%d\n", fails);
+
+    /* nested paren group + WRITE_ONCE store width (sched/core.c shape) */
+    struct task t;
+    int nfails = 0;
+    t.thread_info.flags = 0x11110000UL;
+    t.thread_info.pc = 0x22220000UL;
+    t.thread_info.cpu = 7;
+    t.thread_info.pad2 = 9;
+    t.other = 0x5555;
+    if (nested_size(&t) != 4) nfails++;
+    set_cpu(&t, 42);
+    if (t.thread_info.cpu != 42) nfails++;
+    if (t.thread_info.flags != 0x11110000UL) nfails++;
+    if (t.thread_info.pc != 0x22220000UL) nfails++;
+    if (t.thread_info.pad2 != 9) nfails++;
+    if (t.other != 0x5555) nfails++;
+    printf("TYPEOF_NESTED fails=%d\n", nfails);
+    return (fails != 0 || nfails != 0);
+}
+)C"), "t22: write source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t22: compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t22: native run exit 0: " + run.output);
+            check(run.output.find("TYPEOF_E2E fails=0") != std::string::npos,
+                  "t22: TYPEOF_E2E fails=0 (pointer not truncated): " + run.output);
+            check(run.output.find("TYPEOF_NESTED fails=0") != std::string::npos,
+                  "t22: TYPEOF_NESTED fails=0 (nested paren group + WRITE_ONCE width): " + run.output);
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 22: PASS (typeof paren-chain pointer-load width, native Mach-O)\n");
+    }
+}
+
+// Test 23: const-qualified locals must not be folded to their initializer after mutation.
+// Boot-breaker context: drivers/tty/serial/serial_base_bus.c has
+//   const char *port_match __free(kfree) = NULL;
+//   port_match = kasprintf(...);
+//   if (!port_match) return -ENOMEM;
+// The compiler treated any declaration whose base type mentioned 'const' as a
+// constant-foldable local (including 'const char *' where the pointee is const,
+// not the pointer), recorded const_ok=1 from the NULL initializer, and never
+// invalidated it on assignment. cg_eval_const_cval then folded 'if (!port_match)'
+// to true unconditionally, so uart-pl011 probe always returned -ENOMEM.
+static void run_test23_const_local_mutation_e2e() {
+    printf("\n=== Test 23: const Local Mutation Not Folded to Initializer (E2E) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    {
+        std::string src = dir + "/t23_const_local.c";
+        std::string exe = dir + "/t23_const_local";
+        check(write_text(src, R"C(
+#include <stdio.h>
+
+static int g_calls;
+static const char *maker(int idx) {
+    g_calls++;
+    return idx ? "ok" : 0;
+}
+static int fval(int v) { g_calls++; return v; }
+
+/* const char *p = 0; p = maker(...); if (!p) ... (serial_base_bus shape) */
+static int probe_ptr(int idx) {
+    const char *p = 0;
+    p = maker(idx);
+    if (!p) return -12;
+    return p[0];
+}
+static int probe_ptr_eq(int idx) {
+    const char *p = 0;
+    p = maker(idx);
+    if (p == 0) return -12;
+    return 6;
+}
+/* const int x = 0; x = fval(...); if (x == 0) ... (const_ok invalidation) */
+static int probe_int(int v) {
+    const int x = 0;
+    x = fval(v);
+    if (x == 0) return -1;
+    return x;
+}
+static int probe_int_truth(int v) {
+    const int x = 0;
+    x = fval(v);
+    if (x) return 8;
+    return -1;
+}
+int main(void) {
+    int fails = 0;
+    if (probe_ptr(1) != 'o') fails++;
+    if (probe_ptr(0) != -12) fails++;
+    if (probe_ptr_eq(1) != 6) fails++;
+    if (probe_ptr_eq(0) != -12) fails++;
+    if (probe_int(7) != 7) fails++;
+    if (probe_int(0) != -1) fails++;
+    if (probe_int_truth(3) != 8) fails++;
+    if (probe_int_truth(0) != -1) fails++;
+    /* immutable const local still usable */
+    const int k = 5;
+    int arr[k];
+    for (int i = 0; i < k; i++) arr[i] = i;
+    if (sizeof(arr) != 20) fails++;
+    printf("CONST_LOCAL_E2E fails=%d calls=%d\n", fails, g_calls);
+    return fails != 0;
+}
+)C"), "t23: write source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t23: compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t23: native run exit 0: " + run.output);
+            check(run.output.find("CONST_LOCAL_E2E fails=0") != std::string::npos,
+                  "t23: CONST_LOCAL_E2E fails=0 (mutated const local folded): " + run.output);
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 23: PASS (const local mutation not folded to initializer)\n");
+    }
+}
+
+// Test 24: incomplete global array of pointers to compound literals.
+// Boot-breaker context: arch/arm64/kernel/cpufeature.c arm64_ftr_regs[] uses
+// ARM64_FTR_REG(id, table) -> { .sys_id = id, .reg = &(struct arm64_ftr_reg){...} }
+// for an unsized array. decl_emit_global_init reserved the array storage only
+// after walking the initializer, so nested .Lclit compound literals allocated
+// first in the same data arena and were overwritten by the array elements
+// (reg pointers pointed inside the table itself; sort_ftr_regs read garbage
+// ftr_bits and faulted). The table entries must resolve to distinct literals
+// with intact fields.
+static void run_test24_clit_incomplete_array_e2e() {
+    printf("\n=== Test 24: Compound Literals in Unsized Global Array (E2E) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    {
+        std::string src = dir + "/t24_clit_array.c";
+        std::string exe = dir + "/t24_clit_array";
+        check(write_text(src, R"C(
+#include <stdio.h>
+struct bits { unsigned char width; };
+static const struct bits b_pfr0[] = { { 4 }, { 0 } };
+static const struct bits b_pfr1[] = { { 8 }, { 0 } };
+struct ftr_reg { const char *name; unsigned long mask; const struct bits *bits; };
+struct entry { unsigned int id; struct ftr_reg *reg; };
+#define FTR(sid, table) { .id = sid, .reg = &(struct ftr_reg){ .name = #sid, .mask = (sid) * 3, .bits = table } }
+static const struct entry regs[] = {
+    FTR(0x180100, b_pfr0),
+    FTR(0x180120, b_pfr1),
+};
+int main(void) {
+    int fails = 0;
+    if (sizeof(regs) / sizeof(regs[0]) != 2) fails++;
+    if (regs[0].id != 0x180100 || regs[1].id != 0x180120) fails++;
+    if (regs[0].reg == regs[1].reg) fails++;
+    if (regs[0].reg->bits != b_pfr0) fails++;
+    if (regs[1].reg->bits != b_pfr1) fails++;
+    if (regs[0].reg->mask != 0x180100UL * 3) fails++;
+    if (regs[1].reg->mask != 0x180120UL * 3) fails++;
+    if (regs[0].reg->name[0] != '0') fails++;
+    if (regs[1].reg->name[0] != '0') fails++;
+    if (regs[0].reg->bits[0].width != 4 || regs[0].reg->bits[1].width != 0) fails++;
+    if (regs[1].reg->bits[0].width != 8) fails++;
+    printf("FT_REG_TABLE_E2E fails=%d\n", fails);
+    return fails != 0;
+}
+)C"), "t24: write source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t24: compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t24: native run exit 0: " + run.output);
+            check(run.output.find("FT_REG_TABLE_E2E fails=0") != std::string::npos,
+                  "t24: FT_REG_TABLE_E2E fails=0 (clits not overwritten by table): " + run.output);
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 24: PASS (compound literals in unsized global array)\n");
+    }
+}
+
+// Test 25: brace elision for aggregate locals initialized from a scalar.
+// Boot-breaker context: drivers/of/fdt.c early_init_dt_check_for_usable_mem_range()
+// has "struct memblock_region rgn[MAX_USABLE_RANGES] = {0};". Func-codegen
+// treated the scalar 0 as an aggregate expression and byte-copied sizeof(struct)
+// bytes from the 4-byte scalar temporary (loading an 8-byte "address" from a
+// slot overlapping the rgn address slot) -> translation fault before console.
+static void run_test25_brace_elision_e2e() {
+    printf("\n=== Test 25: Aggregate Brace Elision From Scalar (E2E) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    {
+        std::string src = dir + "/t25_brace_elide.c";
+        std::string exe = dir + "/t25_brace_elide";
+        check(write_text(src, R"C(
+#include <stdio.h>
+struct r { unsigned long base, size; unsigned int flags, nid; };
+struct inner4 { int a[4]; };
+static unsigned long sum_rgn(struct r *rgn) {
+    return rgn[0].base + rgn[0].size + rgn[1].base + rgn[1].size +
+           rgn[0].nid + rgn[1].flags;
+}
+int main(void) {
+    int fails = 0;
+    struct r rgn[2] = {0};
+    if (rgn[0].base || rgn[0].size || rgn[0].flags || rgn[0].nid) fails++;
+    if (rgn[1].base || rgn[1].size || rgn[1].flags || rgn[1].nid) fails++;
+    if (sum_rgn(rgn) != 0) fails++;
+    rgn[0].base = 0x1234;
+    rgn[1].size = 0x5678;
+    if (rgn[0].base != 0x1234 || rgn[0].size != 0) fails++;
+    if (rgn[1].base != 0 || rgn[1].size != 0x5678) fails++;
+    struct r one[2] = { 7 };
+    if (one[0].base != 7 || one[0].size != 0) fails++;
+    if (one[1].base != 0 || one[1].size != 0) fails++;
+    struct inner4 x = { 3 };
+    if (x.a[0] != 3 || x.a[1] != 0 || x.a[2] != 0 || x.a[3] != 0) fails++;
+    struct inner4 xs[2] = {0};
+    xs[1].a[3] = 9;
+    if (xs[0].a[0] != 0 || xs[1].a[0] != 0 || xs[1].a[3] != 9) fails++;
+    printf("BRACE_ELIDE_E2E fails=%d\n", fails);
+    return fails != 0;
+}
+)C"), "t25: write source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t25: compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t25: native run exit 0: " + run.output);
+            check(run.output.find("BRACE_ELIDE_E2E fails=0") != std::string::npos,
+                  "t25: BRACE_ELIDE_E2E fails=0 (aggregate {0} zero-init): " + run.output);
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 25: PASS (aggregate brace elision from scalar)\n");
+    }
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -2875,6 +3661,12 @@ int main(int argc, char** argv) {
     run_test17_kernel_pillars();
     run_test18_uma_parity();
     run_test19_linux_arm64_codegen_gaps();
+    run_test20_linux_kunit_bugfixes();
+    run_test21_member_array_fold_e2e();
+    run_test22_typeof_paren_chain_e2e();
+    run_test23_const_local_mutation_e2e();
+    run_test24_clit_incomplete_array_e2e();
+    run_test25_brace_elision_e2e();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

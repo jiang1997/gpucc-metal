@@ -902,15 +902,18 @@ inline uint ty_is_agg(device const TypeRec* types, uint tid) {
 
 inline uint ty_int_promote(device const TypeRec* types, uint tid) {
     if (tid >= 0xFFFFFFFFu) return TID_I32;
-    uchar k = types[tid].kind;
+    TypeRec tr = types[tid];
+    uchar k = tr.kind;
     switch (k) {
         case TY_BOOL:
         case TY_I8:
         case TY_U8:
         case TY_I16:
         case TY_U16:
-        case TY_ENUM:
             return TID_I32;
+        case TY_ENUM:
+            if (tr.size >= 8u) return tr.is_unsigned ? TID_U64 : TID_I64;
+            return tr.is_unsigned ? TID_U32 : TID_I32;
         case TY_I32: return TID_I32;
         case TY_U32: return TID_U32;
         case TY_I64: return TID_I64;

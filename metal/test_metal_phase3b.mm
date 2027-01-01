@@ -2097,6 +2097,191 @@ struct Reg reg = {
     if (g_fail == fails_before) printf("  Test 12: PASS\n");
 }
 
+// Test 13: Kernel HASH_BITS(ARRAY_SIZE(member-array)) constant folding.
+// Boot-breaker context: workqueue.c's find_worker_executing_work() walks
+// DECLARE_HASHTABLE(busy_hash, 6) via hash_for_each_possible(); HASH_BITS
+// must fold to 6. The original defect (func codegen sizeof((expr)[idx]))
+// made ARRAY_SIZE fold to 0 and the kernel hashed buckets with an unmasked
+// 64-bit index. This locks the decl-side global constants.
+static void run_test13_member_array_fold() {
+    printf("\n=== Test 13: Member-Array ARRAY_SIZE Constant Folding (Decl Pass) ===\n");
+    int fails_before = g_fail;
+    std::string wd = work_dir();
+    std::string src = wd + "/t13_fold.c";
+
+    std::string csrc = std::string(R"C(
+struct hlist_nulls_head { void *next; };
+struct pool { int pad; struct hlist_nulls_head busy_hash[64]; };
+struct pool gpool;
+struct pool *gpoolp = &gpool;
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+int g_ratio_dot   = ARRAY_SIZE(gpool.busy_hash);
+int g_ratio_arrow = ARRAY_SIZE(gpoolp->busy_hash);
+int g_cmp_arrow   = (ARRAY_SIZE(gpoolp->busy_hash) < 2) ? 1 : 0;
+int g_clz_arrow   = 63 - __builtin_clzll(ARRAY_SIZE(gpoolp->busy_hash));
+int g_bcp_den     = __builtin_constant_p(sizeof((gpoolp->busy_hash)[0]));
+)C");
+    check_cond(write_text(src, csrc), "t13: write source");
+    DeclRun dr;
+    bool ok = dr.run({src}, {}, {});
+    check_cond(ok, "t13: decl pass ok: " + dr.err);
+    if (!ok) return;
+    const DeclTuSlice& sl = dr.out.slice(0);
+    check_cond(sl.error_code == 0 && sl.overflow_flags == 0, "t13: 0 errors/overflows");
+    const uint8_t* d = dr.out.tu_data(0);
+    auto get_sym = [&](const char* n) { return find_sym_by_name(dr.out, dr.ts, 0, n); };
+    auto ival = [&](const char* n) -> int {
+        const SymRec* s = get_sym(n);
+        if (!s) return -999;
+        if (s->section == SEC_BSS) return 0;
+        return (int)read_le(d + (uint32_t)s->val, 4);
+    };
+    check_cond(ival("g_ratio_dot") == 64, "t13: dot ARRAY_SIZE folds to 64");
+    check_cond(ival("g_ratio_arrow") == 64, "t13: arrow ARRAY_SIZE folds to 64");
+    check_cond(ival("g_cmp_arrow") == 0, "t13: arrow ratio < 2 folds to 0 (ilog2 chain picks clz branch)");
+    check_cond(ival("g_clz_arrow") == 6, "t13: 63 - clzll(ARRAY_SIZE) folds to 6 (HASH_BITS)");
+    check_cond(ival("g_bcp_den") == 1, "t13: __builtin_constant_p(sizeof((expr)[0])) folds to 1");
+    if (g_fail == fails_before) printf("  Test 13: PASS\n");
+}
+
+// Test 14: typeof() of a parenthesized member chain with '&'-of-paren primary.
+// Boot-breaker context: workqueue.c's list_for_each_entry_rcu() expands
+// READ_ONCE() to *(const volatile typeof(x) *)&(x) with
+// x = (head)->next, head = &(wq)->pwqs, i.e. typeof(((&(wq)->pwqs)->next)).
+// The original defect: the func-codegen typeof evaluator's inner chain walk
+// had no primary branch for '(' after a '&'/'*' prefix, so the whole chain
+// mistyped as int and every load through the casted pointer emitted a
+// 32-bit ldrsw, truncating list_head pointers (kernel init SIGSEGV in
+// wq_adjust_max_active). This locks the decl-side fold of sizeof(typeof(...)).
+static void run_test14_typeof_paren_chain() {
+    printf("\n=== Test 14: typeof() Paren-Chain Type Resolution (Decl Pass) ===\n");
+    int fails_before = g_fail;
+    std::string wd = work_dir();
+    std::string src = wd + "/t14_typeof.c";
+
+    std::string csrc = std::string(R"C(
+struct list_head { struct list_head *next, *prev; };
+struct wq { int pad; struct list_head pwqs; };
+struct wq *gwp;
+
+int g_t1 = sizeof(typeof(((&gwp->pwqs)->next)));    /* 8: ptr(list_head) */
+int g_t2 = sizeof(typeof((&gwp->pwqs)->next));      /* 8: control, no outer parens */
+int g_t3 = sizeof(typeof((gwp->pwqs).next));        /* 8: dot after paren group */
+int g_t4 = sizeof(typeof((&gwp->pwqs)));            /* 8: & of member */
+int g_t5 = sizeof(typeof((gwp->pwqs)));             /* 16: struct list_head */
+int g_t6 = sizeof(typeof(gwp->pwqs.next));          /* 8: flat control */
+
+/* nested paren group (task_cpu / WRITE_ONCE(task_thread_info(p)->cpu) shape) */
+struct ti { unsigned long flags; unsigned long pc; unsigned int cpu; };
+struct task { struct ti thread_info; int other; };
+struct task *gtp;
+int g_t7 = sizeof(typeof((&(gtp)->thread_info)->cpu));   /* 4: u32 field through nested parens */
+int g_t8 = sizeof(typeof((&(gtp)->thread_info)));         /* 8: ptr(ti) */
+)C");
+    check_cond(write_text(src, csrc), "t14: write source");
+    DeclRun dr;
+    bool ok = dr.run({src}, {}, {});
+    check_cond(ok, "t14: decl pass ok: " + dr.err);
+    if (!ok) return;
+    const DeclTuSlice& sl = dr.out.slice(0);
+    check_cond(sl.error_code == 0 && sl.overflow_flags == 0, "t14: 0 errors/overflows");
+    const uint8_t* d = dr.out.tu_data(0);
+    auto get_sym = [&](const char* n) { return find_sym_by_name(dr.out, dr.ts, 0, n); };
+    auto ival = [&](const char* n) -> int {
+        const SymRec* s = get_sym(n);
+        if (!s) return -999;
+        if (s->section == SEC_BSS) return 0;
+        return (int)read_le(d + (uint32_t)s->val, 4);
+    };
+    check_cond(ival("g_t1") == 8, "t14: sizeof(typeof(((&p->m)->next))) folds to 8");
+    check_cond(ival("g_t2") == 8, "t14: sizeof(typeof((&p->m)->next)) folds to 8");
+    check_cond(ival("g_t3") == 8, "t14: sizeof(typeof((p->m).next)) folds to 8");
+    check_cond(ival("g_t4") == 8, "t14: sizeof(typeof(&p->m)) folds to 8");
+    check_cond(ival("g_t5") == 16, "t14: sizeof(typeof((p->m))) folds to 16");
+    check_cond(ival("g_t6") == 8, "t14: sizeof(typeof(p->m.next)) folds to 8");
+    check_cond(ival("g_t7") == 4, "t14: sizeof(typeof((&(p)->ti)->cpu)) folds to 4 (nested paren)");
+    check_cond(ival("g_t8") == 8, "t14: sizeof(typeof((&(p)->ti))) folds to 8 (nested paren)");
+    if (g_fail == fails_before) printf("  Test 14: PASS\n");
+}
+
+// Test 15: unsized global array of pointers to compound literals (decl pass).
+// Boot-breaker context: cpufeature.c arm64_ftr_regs[] (unsized array) entries
+// point at &(struct arm64_ftr_reg){...} compound literals. decl_emit_global_init
+// reserved the array's storage only after walking the initializer, so nested
+// .Lclit objects were allocated from the same data arena starting at the array
+// base and later overwritten by the array element data.
+static void run_test15_clit_unsized_array_layout() {
+    printf("\n=== Test 15: Compound Literals in Unsized Global Array Layout (Decl Pass) ===\n");
+    int fails_before = g_fail;
+    std::string wd = work_dir();
+    std::string src = wd + "/t15_clit_array.c";
+
+    std::string csrc = std::string(R"C(
+struct bits { unsigned char width; };
+static const struct bits b0[] = { { 4 }, { 0 } };
+struct reg { const char *name; unsigned long mask; const struct bits *bits; };
+struct entry { unsigned int sys_id; struct reg *reg; };
+#define INNER(s, i, t) { .sys_id = i, .reg = &(struct reg){ .name = s, .mask = i, .bits = t } }
+#define REG(id, t) INNER(#id, id, t)
+#define SYS_A 0x180100
+#define SYS_B 0x180120
+struct entry regs[] = { REG(SYS_A, b0), REG(SYS_B, b0) };
+)C");
+    check_cond(write_text(src, csrc), "t15: write source");
+    DeclRun dr;
+    bool ok = dr.run({src}, {}, {});
+    check_cond(ok, "t15: decl pass ok: " + dr.err);
+    if (!ok) return;
+    const DeclTuSlice& sl = dr.out.slice(0);
+    check_cond(sl.error_code == 0 && sl.overflow_flags == 0, "t15: 0 errors/overflows");
+    const uint8_t* d = dr.out.tu_data(0);
+    const SymRec* syms = dr.out.tu_syms(0);
+    const DeclDataReloc* drels = dr.out.tu_drelocs(0);
+    auto get_sym = [&](const char* n) { return find_sym_by_name(dr.out, dr.ts, 0, n); };
+    auto reloc_at = [&](uint32_t off, int32_t* out_add = nullptr) -> int {
+        for (uint32_t i = 0; i < sl.num_data_relocs; i++) {
+            if (drels[i].data_off == off) {
+                if (out_add) *out_add = drels[i].addend;
+                return (int)drels[i].sym_idx;
+            }
+        }
+        return -1;
+    };
+    const SymRec* sregs = get_sym("regs");
+    check_cond(sregs != nullptr, "t15: regs symbol");
+    if (sregs) {
+        TypeRec rt = dr.out.tu_types(0)[sregs->type_id];
+        check_cond(rt.kind == TY_ARRAY && rt.array_len == 2u && rt.size == 32u,
+                   "t15: regs[] completed len 2 size 32");
+        uint32_t rb = (uint32_t)sregs->val;
+        check_cond((int)read_le(d + rb, 4) == 0x180100, "t15: regs[0].sys_id");
+        check_cond((int)read_le(d + rb + 16u, 4) == 0x180120, "t15: regs[1].sys_id");
+        int t0 = reloc_at(rb + 8u);
+        int t1 = reloc_at(rb + 24u);
+        check_cond(t0 >= 0 && t0 < (int)sl.num_syms && t1 >= 0 && t1 < (int)sl.num_syms &&
+                   t0 != t1, "t15: regs[0..1].reg -> distinct clit symbols");
+        if (t0 >= 0 && t0 < (int)sl.num_syms && t1 >= 0 && t1 < (int)sl.num_syms) {
+            SymRec c0 = syms[t0], c1 = syms[t1];
+            uint32_t v0 = (uint32_t)c0.val, v1 = (uint32_t)c1.val;
+            check_cond(c0.is_synth_name != 0u && c1.is_synth_name != 0u,
+                       "t15: clit symbols marked synthetic");
+            check_cond(!(v0 < rb + 32u && v0 + 24u > rb) && !(v1 < rb + 32u && v1 + 24u > rb),
+                       "t15: clit storage does not overlap regs[] array");
+            check_cond(v1 >= v0 + 24u || v0 >= v1 + 24u,
+                       "t15: two clit objects do not overlap each other");
+            check_cond((unsigned long)read_le(d + v0 + 8u, 8) == 0x180100UL &&
+                       (unsigned long)read_le(d + v1 + 8u, 8) == 0x180120UL,
+                       "t15: clit .mask fields intact");
+            int bt0 = reloc_at(v0 + 16u);
+            check_cond(bt0 >= 0 && bt0 < (int)sl.num_syms &&
+                       dr.out.sym_name(dr.ts, 0, syms[bt0]) == "b0",
+                       "t15: clit .bits -> b0");
+        }
+    }
+    if (g_fail == fails_before) printf("  Test 15: PASS\n");
+}
+
 int main(int argc, char** argv) {
     bool bench = (argc > 1 && strcmp(argv[1], "--bench") == 0);
     std::string wd = work_dir();
@@ -2121,6 +2306,9 @@ int main(int argc, char** argv) {
     run_test10_alignment_native();
     run_test11_misc_fixes();
     run_test12_linux_arm64_gaps();
+    run_test13_member_array_fold();
+    run_test14_typeof_paren_chain();
+    run_test15_clit_unsized_array_layout();
     printf("\n============================================================\n");
     if (g_fail == 0) printf("ALL PHASE 3B TESTS PASSED (0 failures)\n");
     else printf("PHASE 3B TESTS FAILED: %d failures\n", g_fail);
