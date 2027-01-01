@@ -11,8 +11,8 @@ constant uint PP_HASH_EMPTY_M   = 0xFFFFu;
 constant uint PP_HIDE_EMPTY_M   = 0xFFFFu;
 constant uchar PP_TOK_PLACEMARKER_M = 0u;
 constant uint PP1_MAX_INC_DEPTH = 32u;
-constant uint PP1_HTAB_CAP      = 2048u;
-constant uint PP1_BLOOM_WORDS   = 1024u;
+constant uint PP1_HTAB_CAP      = 8192u;
+constant uint PP1_BLOOM_WORDS   = 2048u;
 constant uint PP1_BLOOM_MASK    = (PP1_BLOOM_WORDS * 32u) - 1u;
 constant uint PP_GAP_SPLIT_MAX  = 4096u;
 
@@ -22,6 +22,8 @@ constant uint PP_OVF_INC_DEPTH   = 1u << 2;
 constant uint PP_OVF_P1_SCRATCH  = 1u << 8;
 constant uint PP_EXEC_OVF_SCRATCH = 1u << 0;
 constant uint PP_EXEC_OVF_STAGE   = 1u << 1;
+constant uint PP_EXEC_OVF_ERR     = 1u << 2;
+constant uint PP2_OUT_RETRY       = 0xFFFFFFFFu;
 
 constant uint CHK_NORMAL_M        = 0u;
 constant uint CHK_RAW_COPY_SAFE_M = 1u << 0;
@@ -165,8 +167,10 @@ struct PpPassParams {
     uint num_chunks;
     uint num_predef_defs;
     uint stage_cap;
+    uint work_count;
+    uint p2_workers;
 };
-static_assert(sizeof(PpPassParams) == 28, "PpPassParams layout mismatch with C++");
+static_assert(sizeof(PpPassParams) == 36, "PpPassParams layout mismatch with C++");
 
 // ============================================================
 // Worker execution state (all pointers are device address space)
@@ -792,8 +796,7 @@ inline bool pp_bloom_test_tu(device const uint* bloom, ulong h) {
            (((bloom[b2 >> 5] >> (b2 & 31u)) & 1u) != 0u);
 }
 
-PP_NOINLINE inline int pp_lookup_macro_by_name(thread PpExecState& st, device const uchar* name, uint len, ulong h) {
-    if (!pp_bloom_test_tu(st.bloom, h)) return -1;
+PP_NOINLINE inline int pp_lookup_active_nobloom(thread PpExecState& st, device const uchar* name, uint len, ulong h) {
     uint bucket = (uint)h & (st.htab_cap - 1u);
     ushort cur = st.htab[bucket];
     ushort tag = (ushort)(h >> 32);
@@ -811,6 +814,11 @@ PP_NOINLINE inline int pp_lookup_macro_by_name(thread PpExecState& st, device co
         guard++;
     }
     return -1;
+}
+
+PP_NOINLINE inline int pp_lookup_macro_by_name(thread PpExecState& st, device const uchar* name, uint len, ulong h) {
+    if (!pp_bloom_test_tu(st.bloom, h)) return -1;
+    return pp_lookup_active_nobloom(st, name, len, h);
 }
 
 PP_NOINLINE inline int pp_lookup_macro_tok(thread PpExecState& st, PpTok t) {

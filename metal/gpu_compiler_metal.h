@@ -42,6 +42,20 @@ struct GpuccProfile {
     double link_wall_ms = 0.0;
     double total_wall_ms = 0.0;
 
+    // Frontend sub-stages (GPU ms)
+    double pp_pass0_ms = 0.0;
+    double pp_pass1_ms = 0.0;
+    double pp_pass2_ms = 0.0;
+    double lex_dfa_ms = 0.0;
+    double lex_tok_ms = 0.0;
+    double struct_idx_ms = 0.0;
+    uint32_t total_chunks = 0;
+    uint32_t total_pp_bytes = 0;
+    // Stage 5 host sub-stages (wall ms)
+    double host_build_ms = 0.0;
+    double custom_sec_ms = 0.0;
+    double asm_merge_ms = 0.0;
+
     // Counts
     uint32_t num_tus = 0;
     uint32_t num_tokens = 0;

@@ -244,8 +244,9 @@ bool run_gpu_decl_pass_metal(
             [enc setBuffer:C.next_tu_buf.buf offset:0 atIndex:24];
             uint32_t num_workers = std::min<uint32_t>(num_tus, DECL_MAX_WORKERS);
             [enc setBytes:&num_workers length:sizeof(uint32_t) atIndex:25];
-            [enc dispatchThreadgroups:MTLSizeMake(decl_ceil_div(num_workers, 64u), 1, 1)
-                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            uint32_t tpg = (num_workers <= 256u) ? 1u : 32u;
+            [enc dispatchThreadgroups:MTLSizeMake(decl_ceil_div(num_workers, tpg), 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
             [enc endEncoding];
         }
         {

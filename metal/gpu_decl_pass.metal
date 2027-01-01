@@ -131,6 +131,7 @@ struct DeclEnv {
     uint tu_id;
     uint tok_start;
     uint tok_end;
+    uint num_synth_syms;
 };
 
 struct DeclScratch {
@@ -2585,12 +2586,8 @@ inline void decl_str_write_rodata(device DeclEnv* E, uint pos, uint end_pos, uin
 
 inline uint decl_make_str_sym(device DeclEnv* E, uint rodata_off) {
     device DeclTuSlice* sl = E->sl;
-    // build ".str.N" in synth buffer
-    uint nidx = 0u;
-    // count existing synth symbols
-    for (uint i = 0u; i < sl->num_syms; i++) {
-        if (E->syms[i].is_synth_name != 0u) nidx++;
-    }
+    // build ".str.N" in synth buffer (O(1) counter maintained per TU)
+    uint nidx = E->num_synth_syms;
     char prefix[5] = { '.', 's', 't', 'r', '.' };
     uint off = sl->synth_size;
     if (off + 32u > sl->synth_cap) {
@@ -2630,7 +2627,9 @@ inline uint decl_make_str_sym(device DeclEnv* E, uint rodata_off) {
     rec._pad = 0u;
     rec.sec_name_off = 0u;
     rec.sec_name_len = 0u;
-    return tu_insert_sym(sl, E->syms, E->sym_hash, sl->hash_cap, h, rec);
+    uint inserted = tu_insert_sym(sl, E->syms, E->sym_hash, sl->hash_cap, h, rec);
+    if (inserted != 0xFFFFFFFFu) E->num_synth_syms = nidx + 1u;
+    return inserted;
 }
 
 inline uint decl_find_or_add_strsym(device DeclEnv* E, uint rodata_off) {
@@ -3683,6 +3682,7 @@ kernel void k_decl_pass_metal(
     E->tu_id = tu_id;
     E->tok_start = tu.tok_start;
     E->tok_end = (tu.tok_count > 0u) ? (tu.tok_start + tu.tok_count) : tu.tok_start;
+    E->num_synth_syms = 0u;
 
     tu_init_builtin_types(E->types);
     if ((sl->opts_flags & 2u) != 0u) {

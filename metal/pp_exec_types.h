@@ -14,8 +14,8 @@
 
 static constexpr uint32_t PP_HASH_EMPTY_M      = 0xFFFFu;
 static constexpr uint32_t PP1_MAX_INC_DEPTH    = 32;
-static constexpr uint32_t PP1_HTAB_CAP         = 2048;   // uint16 buckets per TU
-static constexpr uint32_t PP1_BLOOM_WORDS      = 1024;   // 4 KB per TU (32768 bits)
+static constexpr uint32_t PP1_HTAB_CAP         = 8192;   // uint16 buckets per TU (4x)
+static constexpr uint32_t PP1_BLOOM_WORDS      = 2048;   // 8 KB per TU (65536 bits)
 static constexpr uint32_t PP1_BLOOM_MASK       = PP1_BLOOM_WORDS * 32u - 1u;
 static constexpr uint32_t PP_GAP_SPLIT_MAX     = 4096;
 
@@ -28,6 +28,8 @@ static constexpr uint32_t PP_OVF_P1_SCRATCH    = 1u << 8;
 // Pass 2 retry overflow flags (PpExecControl.overflow_flags).
 static constexpr uint32_t PP_EXEC_OVF_SCRATCH  = 1u << 0;
 static constexpr uint32_t PP_EXEC_OVF_STAGE    = 1u << 1;
+static constexpr uint32_t PP_EXEC_OVF_ERR      = 1u << 2;
+static constexpr uint32_t PP2_OUT_RETRY        = 0xFFFFFFFFu;
 
 // Chunk flags (PpChunk.flags).
 static constexpr uint32_t CHK_NORMAL           = 0u;
@@ -214,5 +216,7 @@ struct PpPassParams {
     uint32_t num_chunks;
     uint32_t num_predef_defs;
     uint32_t stage_cap;
+    uint32_t work_count;
+    uint32_t p2_workers;
 };
-static_assert(sizeof(PpPassParams) == 28, "PpPassParams layout");
+static_assert(sizeof(PpPassParams) == 36, "PpPassParams layout");

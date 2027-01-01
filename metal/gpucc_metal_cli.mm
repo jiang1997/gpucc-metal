@@ -47,14 +47,31 @@ static void print_profile(const GpuccProfile& p, double link_ms) {
     fprintf(stderr, "  vfs:              %8.3f ms wall\n", p.vfs_ms);
     fprintf(stderr, "  frontend:         %8.3f ms GPU  %8.3f ms wall\n",
             p.frontend_gpu_ms, p.frontend_wall_ms);
+    fprintf(stderr, "  --- frontend sub-stages ---\n");
+    fprintf(stderr, "  pp pass0:         %8.3f ms GPU\n", p.pp_pass0_ms);
+    fprintf(stderr, "  pp pass1:         %8.3f ms GPU\n", p.pp_pass1_ms);
+    fprintf(stderr, "  pp pass2:         %8.3f ms GPU\n", p.pp_pass2_ms);
+    fprintf(stderr, "  lex dfa:          %8.3f ms GPU\n", p.lex_dfa_ms);
+    fprintf(stderr, "  lex tok:          %8.3f ms GPU\n", p.lex_tok_ms);
+    fprintf(stderr, "  struct index:     %8.3f ms GPU\n", p.struct_idx_ms);
+    fprintf(stderr, "  pp chunks:        %u  total pp bytes: %u\n",
+            p.total_chunks, p.total_pp_bytes);
     fprintf(stderr, "  decl pass:        %8.3f ms GPU  %8.3f ms wall\n",
             p.decl_gpu_ms, p.decl_wall_ms);
     fprintf(stderr, "  func codegen:     %8.3f ms GPU  %8.3f ms wall\n",
             p.codegen_gpu_ms, p.codegen_wall_ms);
+    fprintf(stderr, "  --- stage 5 host sub-stages ---\n");
+    fprintf(stderr, "  host build+remap: %8.3f ms wall\n", p.host_build_ms);
     fprintf(stderr, "  arm64 lowering:   %8.3f ms GPU\n", p.lower_gpu_ms);
     fprintf(stderr, "  macho emit:       %8.3f ms GPU\n", p.macho_gpu_ms);
     fprintf(stderr, "  backend total:    %8.3f ms wall\n", p.backend_wall_ms);
+    fprintf(stderr, "  stage 5a custom:  %8.3f ms wall\n", p.custom_sec_ms);
+    fprintf(stderr, "  stage 5b asm:     %8.3f ms wall\n", p.asm_merge_ms);
     if (link_ms > 0.0) fprintf(stderr, "  link (clang):     %8.3f ms wall\n", link_ms);
+    double accounted = p.vfs_ms + p.frontend_wall_ms + p.decl_wall_ms +
+                       p.codegen_wall_ms + p.host_build_ms + p.backend_wall_ms +
+                       p.custom_sec_ms + p.asm_merge_ms;
+    fprintf(stderr, "  residual/other:   %8.3f ms wall\n", p.total_wall_ms - accounted);
     fprintf(stderr, "  total wall:       %8.3f ms\n", p.total_wall_ms + link_ms);
     uint64_t ah = 0, am = 0;
     metal_binary_archive_stats(&ah, &am);

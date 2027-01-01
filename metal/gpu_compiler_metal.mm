@@ -13,7 +13,9 @@
 #include <vector>
 #include <unordered_set>
 #include <algorithm>
+#include <atomic>
 #include <mutex>
+#include <thread>
 #include <unistd.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -164,6 +166,14 @@ bool gpucc_compile_metal(
         gpu_run_frontend_metal(vfs, d_tus, num_tus, ts, fprof);
         prof.frontend_gpu_ms = fprof.total_gpu_ms;
         prof.frontend_wall_ms = fprof.total_wall_ms;
+        prof.pp_pass0_ms = fprof.pp_pass0_ms;
+        prof.pp_pass1_ms = fprof.pp_pass1_ms;
+        prof.pp_pass2_ms = fprof.pp_pass2_ms;
+        prof.lex_dfa_ms = fprof.lex_dfa_ms;
+        prof.lex_tok_ms = fprof.lex_tok_ms;
+        prof.struct_idx_ms = fprof.struct_idx_ms;
+        prof.total_chunks = fprof.total_chunks;
+        prof.total_pp_bytes = fprof.total_pp_bytes;
         prof.num_tokens = ts.total_tokens;
 
         // ---------------- Stage 3: GPU Decl Pass (3B) ----------------
@@ -186,6 +196,7 @@ bool gpucc_compile_metal(
         }
 
         // ---------------- Stage 5: Merge + GPU remap + Lowering/Mach-O (3A) ----------------
+        auto t_host0 = std::chrono::high_resolution_clock::now();
         const CgJobSlice* hjobs = cgout.jobs();
         const uint8_t* ro_blob = cgout.ro.ptr<uint8_t>();
         const uint8_t* sinit_blob = cgout.sinit.ptr<uint8_t>();
@@ -717,6 +728,10 @@ bool gpucc_compile_metal(
                 return fail("gpucc: " + rerr);
             }
         }
+        {
+            auto t_host1 = std::chrono::high_resolution_clock::now();
+            prof.host_build_ms = std::chrono::duration<double, std::milli>(t_host1 - t_host0).count();
+        }
 
         double lower_gpu = 0.0, macho_gpu = 0.0, backend_wall = 0.0;
         uint32_t external_ops_count = cgout.ops.buf
@@ -734,59 +749,138 @@ bool gpucc_compile_metal(
         prof.total_code_words = out_macho.total_code_words;
         prof.total_obj_bytes = out_macho.total_obj_bytes;
 
-        // ---------------- Stage 5a: ELF64 Custom Sections (only if TU uses section("...")) ----------------
-        if (opts.emit_elf64) {
-            for (uint32_t tu = 0; tu < num_tus; tu++) {
-                if (tu_failed[tu]) continue;
-                if (!elf_tu_has_custom_sections(decl, tu, ts)) continue;
-                std::vector<uint8_t> custom_obj;
-                std::string cerr;
-                if (!elf_emit_tu_with_custom_sections(builder.in, out_macho, decl, ts, tu,
-                                                      tu_decl_maps[tu], custom_obj, cerr)) {
-                    if (best_effort) {
-                        fprintf(stderr, "  [sec fail] TU %u: %s\n", tu, cerr.c_str());
-                        tu_failed[tu] = 1u;
-                        out_macho.failed_tus[tu] = 1u;
-                        continue;
-                    }
-                    return fail("gpucc: " + cerr);
+        // ---------------- Stage 5a: ELF64 Custom Sections (parallel) ----------------
+        {
+            auto t_sec0 = std::chrono::high_resolution_clock::now();
+            std::vector<uint32_t> work_tus;
+            if (opts.emit_elf64) {
+                for (uint32_t tu = 0; tu < num_tus; tu++) {
+                    if (tu_failed[tu]) continue;
+                    if (!elf_tu_has_custom_sections(decl, tu, ts)) continue;
+                    work_tus.push_back(tu);
                 }
-                if (out_macho.override_objs.size() < num_tus) out_macho.override_objs.resize(num_tus);
-                out_macho.override_objs[tu] = std::move(custom_obj);
             }
+            if (!work_tus.empty() && out_macho.override_objs.size() < num_tus) {
+                out_macho.override_objs.resize(num_tus);
+            }
+            std::vector<std::string> tu_errs(num_tus);
+            std::vector<uint8_t> tu_sec_failed(num_tus, 0u);
+            if (!work_tus.empty()) {
+                unsigned hw = std::thread::hardware_concurrency();
+                if (hw == 0u) hw = 1u;
+                if (hw > 8u) hw = 8u;
+                size_t num_threads = std::min<size_t>(work_tus.size(), (size_t)hw);
+                if (num_threads == 0u) num_threads = 1u;
+                std::atomic<size_t> next_idx{0};
+                std::vector<std::thread> threads;
+                threads.reserve(num_threads);
+                for (size_t ti = 0; ti < num_threads; ti++) {
+                    threads.emplace_back([&]() {
+                        for (;;) {
+                            size_t wi = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (wi >= work_tus.size()) break;
+                            uint32_t tu = work_tus[wi];
+                            std::vector<uint8_t> custom_obj;
+                            std::string cerr;
+                            if (!elf_emit_tu_with_custom_sections(
+                                    builder.in, out_macho, decl, ts, tu,
+                                    tu_decl_maps[tu], custom_obj, cerr)) {
+                                tu_sec_failed[tu] = 1u;
+                                tu_errs[tu] = std::move(cerr);
+                                continue;
+                            }
+                            out_macho.override_objs[tu] = std::move(custom_obj);
+                        }
+                    });
+                }
+                for (auto& th : threads) th.join();
+            }
+            // Deterministic error handling in ascending TU order.
+            for (uint32_t tu = 0; tu < num_tus; tu++) {
+                if (!tu_sec_failed[tu]) continue;
+                if (best_effort) {
+                    fprintf(stderr, "  [sec fail] TU %u: %s\n", tu, tu_errs[tu].c_str());
+                    tu_failed[tu] = 1u;
+                    out_macho.failed_tus[tu] = 1u;
+                    continue;
+                }
+                return fail("gpucc: " + tu_errs[tu]);
+            }
+            auto t_sec1 = std::chrono::high_resolution_clock::now();
+            prof.custom_sec_ms = std::chrono::duration<double, std::milli>(t_sec1 - t_sec0).count();
         }
 
-        // ---------------- Stage 5b: Host ARM64 Inline/File-Scope Asm Merge (only if used) ----------------
-        for (uint32_t tu = 0; tu < num_tus; tu++) {
-            if (tu_failed[tu]) continue;
-            const std::vector<std::string>& file_asms = tu_file_asms[tu];
-            if (file_asms.empty() && tu_asm_sites[tu].empty()) continue;
-
-            std::string asm_src;
-            std::string aerr;
-            if (!asm_build_tu_source(ts, file_asms, tu_asm_sites[tu], opts.emit_elf64, asm_src, aerr)) {
+        // ---------------- Stage 5b: Host ARM64 Inline/File-Scope Asm Merge (parallel) ----------------
+        {
+            auto t_asm0 = std::chrono::high_resolution_clock::now();
+            std::vector<uint32_t> work_tus;
+            for (uint32_t tu = 0; tu < num_tus; tu++) {
+                if (tu_failed[tu]) continue;
+                if (tu_file_asms[tu].empty() && tu_asm_sites[tu].empty()) continue;
+                work_tus.push_back(tu);
+            }
+            if (!work_tus.empty() && out_macho.override_objs.size() < num_tus) {
+                out_macho.override_objs.resize(num_tus);
+            }
+            std::vector<std::string> tu_errs(num_tus);
+            std::vector<uint8_t> tu_asm_failed(num_tus, 0u);
+            std::vector<uint8_t> tu_asm_err_kind(num_tus, 0u);
+            if (!work_tus.empty()) {
+                unsigned hw = std::thread::hardware_concurrency();
+                if (hw == 0u) hw = 1u;
+                if (hw > 8u) hw = 8u;
+                size_t num_threads = std::min<size_t>(work_tus.size(), (size_t)hw);
+                if (num_threads == 0u) num_threads = 1u;
+                std::atomic<size_t> next_idx{0};
+                std::vector<std::thread> threads;
+                threads.reserve(num_threads);
+                for (size_t ti = 0; ti < num_threads; ti++) {
+                    threads.emplace_back([&]() {
+                        for (;;) {
+                            size_t wi = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (wi >= work_tus.size()) break;
+                            uint32_t tu = work_tus[wi];
+                            const std::vector<std::string>& file_asms = tu_file_asms[tu];
+                            std::string asm_src;
+                            std::string aerr;
+                            if (!asm_build_tu_source(ts, file_asms, tu_asm_sites[tu],
+                                                     opts.emit_elf64, asm_src, aerr)) {
+                                tu_asm_failed[tu] = 1u;
+                                tu_asm_err_kind[tu] = 1u;
+                                tu_errs[tu] = std::move(aerr);
+                                continue;
+                            }
+                            std::vector<uint8_t> merged;
+                            if (!asm_assemble_and_merge_tu(
+                                    out_macho.obj_ptr(tu), out_macho.obj_size(tu),
+                                    asm_src, opts.emit_elf64, tu_localize_syms[tu],
+                                    merged, aerr)) {
+                                tu_asm_failed[tu] = 1u;
+                                tu_asm_err_kind[tu] = 2u;
+                                tu_errs[tu] = std::move(aerr);
+                                continue;
+                            }
+                            out_macho.override_objs[tu] = std::move(merged);
+                        }
+                    });
+                }
+                for (auto& th : threads) th.join();
+            }
+            // Deterministic error handling in ascending TU order.
+            for (uint32_t tu = 0; tu < num_tus; tu++) {
+                if (!tu_asm_failed[tu]) continue;
                 if (best_effort) {
-                    fprintf(stderr, "  [asm build fail] TU %u: %s\n", tu, aerr.c_str());
+                    fprintf(stderr, "  [asm %s fail] TU %u: %s\n",
+                            tu_asm_err_kind[tu] == 1u ? "build" : "merge",
+                            tu, tu_errs[tu].c_str());
                     tu_failed[tu] = 1u;
                     out_macho.failed_tus[tu] = 1u;
                     continue;
                 }
-                return fail("gpucc: " + aerr);
+                return fail("gpucc: " + tu_errs[tu]);
             }
-            std::vector<uint8_t> merged;
-            if (!asm_assemble_and_merge_tu(out_macho.obj_ptr(tu), out_macho.obj_size(tu),
-                                           asm_src, opts.emit_elf64, tu_localize_syms[tu],
-                                           merged, aerr)) {
-                if (best_effort) {
-                    fprintf(stderr, "  [asm merge fail] TU %u: %s\n", tu, aerr.c_str());
-                    tu_failed[tu] = 1u;
-                    out_macho.failed_tus[tu] = 1u;
-                    continue;
-                }
-                return fail("gpucc: " + aerr);
-            }
-            if (out_macho.override_objs.size() < num_tus) out_macho.override_objs.resize(num_tus);
-            out_macho.override_objs[tu] = std::move(merged);
+            auto t_asm1 = std::chrono::high_resolution_clock::now();
+            prof.asm_merge_ms = std::chrono::duration<double, std::milli>(t_asm1 - t_asm0).count();
         }
         if (!out_macho.override_objs.empty()) {
             uint64_t tot = 0;

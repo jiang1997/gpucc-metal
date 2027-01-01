@@ -122,10 +122,10 @@ kernel void k_pp_expand_chunks(
     device uint* d_stage_off [[buffer(13)]],
     device atomic_uint* ctrl [[buffer(14)]],
     constant PpPassParams& pp [[buffer(15)]],
+    device const uint* d_work_ids [[buffer(16)]],
     uint gid [[thread_position_in_grid]])
 {
-    uint num_workers = (pp.num_chunks < 512u) ? pp.num_chunks : 512u;
-    if (gid >= num_workers) return;
+    if (gid >= pp.p2_workers) return;
 
     device uchar* base = d_scratch + (ulong)gid * (ulong)layout.stride;
     PpExecState st;
@@ -175,8 +175,9 @@ kernel void k_pp_expand_chunks(
     st.max_vers = pp.max_vers_per_tu;
 
     while (true) {
-        uint cid = atomic_fetch_add_explicit(ctrl + 2, 1u, memory_order_relaxed);
-        if (cid >= pp.num_chunks) break;
+        uint wi = atomic_fetch_add_explicit(ctrl + 2, 1u, memory_order_relaxed);
+        if (wi >= pp.work_count) break;
+        uint cid = d_work_ids[wi];
         PpChunk c = d_chunks[cid];
 
         pp_reset_scratch(st);
@@ -347,7 +348,7 @@ kernel void k_pp_expand_chunks(
                                              vfs_slab[id_start + 1u] == '_');
                             if (!bloom_hit && !maybe_bi) continue;
                             int def_id = bloom_hit
-                                ? pp_lookup_macro_by_name(st, vfs_slab + id_start, id_len, h)
+                                ? pp_lookup_active_nobloom(st, vfs_slab + id_start, id_len, h)
                                 : -1;
                             bool is_bi = maybe_bi &&
                                 pp_is_builtin_defined_name(vfs_slab + id_start, id_len);
@@ -444,11 +445,17 @@ kernel void k_pp_expand_chunks(
             }
         }
 
-        if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) {
-            atomic_fetch_or_explicit(ctrl + 1, st.overflow, memory_order_relaxed);
+        if (st.err != 0u) {
+            atomic_fetch_or_explicit(ctrl + 1, PP_EXEC_OVF_ERR, memory_order_relaxed);
             d_out_len[cid] = 0u;
             d_stage_off[cid] = 0u;
             break;
+        }
+        if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) {
+            atomic_fetch_or_explicit(ctrl + 1, st.overflow, memory_order_relaxed);
+            d_out_len[cid] = PP2_OUT_RETRY;
+            d_stage_off[cid] = 0u;
+            continue;
         }
 
         uint raw_len = st.out_used;
@@ -462,7 +469,7 @@ kernel void k_pp_expand_chunks(
         uint soff = atomic_fetch_add_explicit(ctrl + 0, padded, memory_order_relaxed);
         if ((ulong)soff + (ulong)padded > (ulong)pp.stage_cap) {
             atomic_fetch_or_explicit(ctrl + 1, PP_EXEC_OVF_STAGE, memory_order_relaxed);
-            d_out_len[cid] = 0u;
+            d_out_len[cid] = PP2_OUT_RETRY;
             d_stage_off[cid] = 0u;
             break;
         }

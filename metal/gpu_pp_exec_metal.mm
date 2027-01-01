@@ -93,6 +93,16 @@ static uint32_t ceil_div_u32(uint32_t a, uint32_t b) {
     return (a == 0u) ? 0u : (uint32_t)(((uint64_t)a + b - 1u) / b);
 }
 
+static uint32_t next_pow2_clamped(uint32_t v, uint32_t lo, uint32_t hi) {
+    if (v <= lo) return lo;
+    if (v >= hi) return hi;
+    v--;
+    v |= v >> 1; v |= v >> 2; v |= v >> 4; v |= v >> 8; v |= v >> 16;
+    v++;
+    if (v > hi) v = hi;
+    return v;
+}
+
 // ============================================================
 // Pipeline + scratch cache
 // ============================================================
@@ -108,6 +118,7 @@ struct GpuPpExecCacheMetal {
     MetalBuffer raw_chunks, visited, tu_nchunks, tu_chunk_off, chunks;
     MetalBuffer p1_scratch;
     MetalBuffer out_len, out_off, stage_off, stage, ctrl, p2_scratch, stitched_slab;
+    MetalBuffer work_ids;
 
     // Adaptive hints learned from overflow retries (shared across calls).
     uint32_t hint_max_vers = 1024u;
@@ -188,11 +199,26 @@ static void run_gpu_preprocessor_impl(
         uint32_t visited_words = (vfs.num_files + 31u) / 32u;
         if (visited_words == 0u) visited_words = 1u;
 
+        // Pre-seed Pass 1 capacities from Pass 0 counts so large (Linux) batches
+        // avoid repeated doubling retries starting from 1024.
+        {
+            uint32_t est_vers = next_pow2_clamped(
+                std::max<uint32_t>(1024u, pass0.num_vmd_defs / 2u), 1024u, 32768u);
+            uint32_t est_chunks = next_pow2_clamped(
+                std::max<uint32_t>(1024u, pass0.num_dirs / 4u), 1024u, 32768u);
+            max_vers = std::max(max_vers, est_vers);
+            max_chunks = std::max(max_chunks, est_chunks);
+            if (max_vers > 65534u) max_vers = 65534u;
+            if (max_chunks > (1u << 20)) max_chunks = 1u << 20;
+        }
+
         // ---------------- Pass 1: skeleton + compaction ----------------
         double p1_gpu = 0.0;
         uint32_t total_chunks = 0u;
+        int p1_attempts = 0;
 
         for (int attempt = 0; attempt < 24; attempt++) {
+            p1_attempts = attempt + 1;
             PpScratchLayout L1 = build_layout(scale_caps(PP1_BASE_CAPS, p1_scale));
             size_t scratch_bytes = checked_mul_sz((size_t)num_tus, (size_t)L1.stride, "pass1 scratch");
             C.p1_scratch.ensure(dev, scratch_bytes);
@@ -239,7 +265,9 @@ static void run_gpu_preprocessor_impl(
                 [enc setBuffer:d_tus offset:0 atIndex:18];
                 [enc setBytes:&pp length:sizeof(pp) atIndex:19];
                 [enc setBuffer:C.tu_nchunks.buf offset:0 atIndex:20];
-                uint32_t tpg = 64u;
+                // One TU per threadgroup on small batches spreads every TU across
+                // all Apple M4 GPU cores with zero inter-TU SIMD divergence.
+                uint32_t tpg = (num_tus <= 256u) ? 1u : 32u;
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(num_tus, tpg), 1, 1)
                       threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
                 [enc endEncoding];
@@ -296,6 +324,10 @@ static void run_gpu_preprocessor_impl(
                 fprintf(stderr, "[Metal] pp: pass1 retries exhausted\n");
                 exit(1);
             }
+        }
+        if (getenv("GPUCC_PP_TRACE")) {
+            fprintf(stderr, "  [p1] attempts=%d max_vers=%u max_chunks=%u p1_scale=%u\n",
+                    p1_attempts, max_vers, max_chunks, p1_scale);
         }
 
         // Scan per-TU chunk counts and compact raw chunks into contiguous d_chunks.
@@ -434,17 +466,6 @@ static void run_gpu_preprocessor_impl(
 
         // ---------------- Pass 2: parallel expansion + gather ----------------
         double p2_gpu = 0.0;
-        uint32_t p2_scale = C.hint_p2_scale;
-        if (total_chunks > 0u) {
-            const PpChunk* chp = C.chunks.ptr<PpChunk>();
-            uint32_t max_ch_len = 0u;
-            for (uint32_t i = 0u; i < total_chunks; i++) {
-                if (chp[i].src_len > max_ch_len) max_ch_len = chp[i].src_len;
-            }
-            while (p2_scale < 32u && (uint64_t)PP2_BASE_CAPS.out * p2_scale < (uint64_t)max_ch_len * 2ULL) {
-                p2_scale *= 2u;
-            }
-        }
         uint64_t est_stage = (uint64_t)vfs.data_size * 4ULL +
                              (uint64_t)total_chunks * 128ULL + 65536ULL;
         if (est_stage > 0x7FFFFFF0ULL) est_stage = 0x7FFFFFF0ULL;
@@ -453,107 +474,277 @@ static void run_gpu_preprocessor_impl(
         if (stage_cap > 0x7FFFF000ULL) stage_cap = 0x7FFFF000ULL;
 
         uint32_t total_pp_bytes = 0u;
-        uint32_t p2_workers = std::min<uint32_t>(total_chunks, 512u);
+        uint32_t max_p2_workers = 0u;
         uint64_t peak_p2_scratch = 0u;
-        for (int attempt = 0; attempt < 24; attempt++) {
-            PpScratchLayout L2 = build_layout(scale_caps(PP2_BASE_CAPS, p2_scale));
-            size_t scratch2 = checked_mul_sz((size_t)p2_workers, (size_t)L2.stride, "pass2 scratch");
-            if ((uint64_t)scratch2 > peak_p2_scratch) peak_p2_scratch = (uint64_t)scratch2;
-            C.p2_scratch.ensure(dev, scratch2);
-            C.out_len.ensure(dev, ((size_t)total_chunks + 1u) * sizeof(uint32_t));
-            C.out_off.ensure(dev, ((size_t)total_chunks + 1u) * sizeof(uint32_t));
+
+        C.out_len.ensure(dev, ((size_t)total_chunks + 1u) * sizeof(uint32_t));
+        C.out_off.ensure(dev, ((size_t)total_chunks + 1u) * sizeof(uint32_t));
+        C.out_len.ptr<uint32_t>()[total_chunks] = 0u;
+
+        if (total_chunks > 0u) {
+            const PpChunk* chp = C.chunks.ptr<PpChunk>();
             C.stage_off.ensure(dev, (size_t)total_chunks * sizeof(uint32_t));
             C.ctrl.ensure(dev, sizeof(PpExecControl));
-            C.stage.ensure(dev, (size_t)stage_cap + 16u);
+            C.work_ids.ensure(dev, (size_t)total_chunks * sizeof(uint32_t));
 
-            // Host reset control block + scan sentinel.
+            uint32_t* out_len_host = C.out_len.ptr<uint32_t>();
+            uint32_t* stage_off_host = C.stage_off.ptr<uint32_t>();
+
+            // Build heavy-first work lists (descending log2(src_len) buckets).
+            // Zero-length normal chunks need no GPU work at all.
+            std::vector<uint32_t> normal_ids, large_ids;
             {
-                PpExecControl* cp = C.ctrl.ptr<PpExecControl>();
-                cp->stage_bump = 0u;
-                cp->overflow_flags = 0u;
-                cp->next_chunk = 0u;
-                cp->reserved = 0u;
-                C.out_len.ptr<uint32_t>()[total_chunks] = 0u;
-            }
-
-            PpPassParams pp{};
-            pp.num_tus = num_tus;
-            pp.max_vers_per_tu = max_vers;
-            pp.max_chunks_per_tu = max_chunks;
-            pp.visited_words = visited_words;
-            pp.num_chunks = total_chunks;
-            pp.num_predef_defs = pass0.num_predef_defs;
-            pp.stage_cap = (uint32_t)stage_cap;
-
-            if (total_chunks > 0u) {
-                id<MTLCommandBuffer> cbx = [metal_queue() commandBuffer];
-                {
-                    id<MTLComputeCommandEncoder> enc = [cbx computeCommandEncoder];
-                    [enc setComputePipelineState:C.p_p2_expand];
-                    [enc setBuffer:pass2_slab offset:0 atIndex:0];
-                    [enc setBytes:&vp length:sizeof(vp) atIndex:1];
-                    [enc setBuffer:pass0.vmd_defs.buf offset:0 atIndex:2];
-                    [enc setBuffer:pass0.vmd_params.buf offset:0 atIndex:3];
-                    [enc setBuffer:pass0.vmd_text.buf offset:0 atIndex:4];
-                    [enc setBuffer:C.tu_vers.buf offset:0 atIndex:5];
-                    [enc setBuffer:C.tu_htab.buf offset:0 atIndex:6];
-                    [enc setBuffer:C.tu_bloom.buf offset:0 atIndex:7];
-                    [enc setBuffer:C.chunks.buf offset:0 atIndex:8];
-                    [enc setBuffer:C.p2_scratch.buf offset:0 atIndex:9];
-                    [enc setBytes:&L2 length:sizeof(L2) atIndex:10];
-                    [enc setBuffer:C.stage.buf offset:0 atIndex:11];
-                    [enc setBuffer:C.out_len.buf offset:0 atIndex:12];
-                    [enc setBuffer:C.stage_off.buf offset:0 atIndex:13];
-                    [enc setBuffer:C.ctrl.buf offset:0 atIndex:14];
-                    [enc setBytes:&pp length:sizeof(pp) atIndex:15];
-                    uint32_t tpg = 64u;
-                    [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(p2_workers, tpg), 1, 1)
-                          threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
-                    [enc endEncoding];
+                std::vector<uint32_t> buckets[16];
+                for (uint32_t cid = 0u; cid < total_chunks; cid++) {
+                    const PpChunk& ch = chp[cid];
+                    if ((ch.flags & (CHK_TU_END | CHK_PRAGMA_RAW)) == 0u &&
+                        ch.src_len == 0u) {
+                        out_len_host[cid] = 0u;
+                        stage_off_host[cid] = 0u;
+                        continue;
+                    }
+                    uint32_t len = ch.src_len;
+                    uint32_t b = 0u;
+                    if (len > 0u) {
+                        b = 31u - (uint32_t)__builtin_clz(len);
+                        if (b > 15u) b = 15u;
+                    }
+                    buckets[b].push_back(cid);
                 }
-                double att_ms = metal_commit_wait(cbx);
-                p2_gpu += att_ms;
-                if (getenv("GPUCC_PP_TRACE")) {
-                    PpExecControl ctl_dbg = *C.ctrl.ptr<PpExecControl>();
-                    fprintf(stderr, "  [p2 attempt %d] scale=%u stage_cap=%llu workers=%u gpu=%.1fms ovf=0x%x bump=%u\n",
-                            attempt, p2_scale, (unsigned long long)stage_cap, p2_workers, att_ms,
-                            ctl_dbg.overflow_flags, ctl_dbg.stage_bump);
+                for (int b = 15; b >= 0; b--) {
+                    for (uint32_t cid : buckets[b]) {
+                        if (chp[cid].src_len > 12288u) large_ids.push_back(cid);
+                        else normal_ids.push_back(cid);
+                    }
                 }
             }
 
-            PpExecControl ctl = *C.ctrl.ptr<PpExecControl>();
-            bool ovf_scratch = (ctl.overflow_flags & PP_EXEC_OVF_SCRATCH) != 0u;
-            bool ovf_stage = (ctl.overflow_flags & PP_EXEC_OVF_STAGE) != 0u ||
-                             ((uint64_t)ctl.stage_bump > stage_cap);
-            if (!ovf_scratch && !ovf_stage) {
-                // Sum exact per-chunk output sizes host-side (unified memory)
-                // to size ts.src_buf before the GPU scan+gather pass.
-                const uint32_t* ol = C.out_len.ptr<uint32_t>();
+            bool p2_done = normal_ids.empty() && large_ids.empty();
+            int outer_attempt = 0;
+            for (; outer_attempt < 24 && !p2_done; outer_attempt++) {
+                C.stage.ensure(dev, (size_t)stage_cap + 16u);
+                bool stage_initialized = false;
+                bool need_stage_grow = false;
+
+                auto run_expand_pass = [&](const std::vector<uint32_t>& ids,
+                                           uint32_t scale,
+                                           uint32_t workers_cap,
+                                           uint32_t tpg,
+                                           bool reset_stage_bump) -> PpExecControl {
+                    PpExecControl ctl{};
+                    if (ids.empty()) return ctl;
+                    uint32_t work_count = (uint32_t)ids.size();
+                    uint32_t p2_workers = std::min<uint32_t>(work_count, workers_cap);
+                    if (p2_workers == 0u) return ctl;
+                    PpScratchLayout L2 = build_layout(scale_caps(PP2_BASE_CAPS, scale));
+                    size_t scratch2 = checked_mul_sz((size_t)p2_workers, (size_t)L2.stride, "pass2 scratch");
+                    if ((uint64_t)scratch2 > peak_p2_scratch) peak_p2_scratch = (uint64_t)scratch2;
+                    if (p2_workers > max_p2_workers) max_p2_workers = p2_workers;
+                    C.p2_scratch.ensure(dev, scratch2);
+                    memcpy(C.work_ids.raw(), ids.data(), (size_t)work_count * sizeof(uint32_t));
+
+                    // Preserve stage_bump across scratch-retry passes so retry chunks
+                    // append without clobbering already-staged chunks.
+                    PpExecControl* cp = C.ctrl.ptr<PpExecControl>();
+                    if (reset_stage_bump) cp->stage_bump = 0u;
+                    cp->overflow_flags = 0u;
+                    cp->next_chunk = 0u;
+                    cp->reserved = 0u;
+
+                    PpPassParams pp{};
+                    pp.num_tus = num_tus;
+                    pp.max_vers_per_tu = max_vers;
+                    pp.max_chunks_per_tu = max_chunks;
+                    pp.visited_words = visited_words;
+                    pp.num_chunks = total_chunks;
+                    pp.num_predef_defs = pass0.num_predef_defs;
+                    pp.stage_cap = (uint32_t)stage_cap;
+                    pp.work_count = work_count;
+                    pp.p2_workers = p2_workers;
+
+                    id<MTLCommandBuffer> cbx = [metal_queue() commandBuffer];
+                    {
+                        id<MTLComputeCommandEncoder> enc = [cbx computeCommandEncoder];
+                        [enc setComputePipelineState:C.p_p2_expand];
+                        [enc setBuffer:pass2_slab offset:0 atIndex:0];
+                        [enc setBytes:&vp length:sizeof(vp) atIndex:1];
+                        [enc setBuffer:pass0.vmd_defs.buf offset:0 atIndex:2];
+                        [enc setBuffer:pass0.vmd_params.buf offset:0 atIndex:3];
+                        [enc setBuffer:pass0.vmd_text.buf offset:0 atIndex:4];
+                        [enc setBuffer:C.tu_vers.buf offset:0 atIndex:5];
+                        [enc setBuffer:C.tu_htab.buf offset:0 atIndex:6];
+                        [enc setBuffer:C.tu_bloom.buf offset:0 atIndex:7];
+                        [enc setBuffer:C.chunks.buf offset:0 atIndex:8];
+                        [enc setBuffer:C.p2_scratch.buf offset:0 atIndex:9];
+                        [enc setBytes:&L2 length:sizeof(L2) atIndex:10];
+                        [enc setBuffer:C.stage.buf offset:0 atIndex:11];
+                        [enc setBuffer:C.out_len.buf offset:0 atIndex:12];
+                        [enc setBuffer:C.stage_off.buf offset:0 atIndex:13];
+                        [enc setBuffer:C.ctrl.buf offset:0 atIndex:14];
+                        [enc setBytes:&pp length:sizeof(pp) atIndex:15];
+                        [enc setBuffer:C.work_ids.buf offset:0 atIndex:16];
+                        [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(p2_workers, tpg), 1, 1)
+                              threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                        [enc endEncoding];
+                    }
+                    double att_ms = metal_commit_wait(cbx);
+                    p2_gpu += att_ms;
+                    ctl = *C.ctrl.ptr<PpExecControl>();
+                    if (getenv("GPUCC_PP_TRACE")) {
+                        fprintf(stderr, "  [p2 pass] outer=%d scale=%u stage_cap=%llu workers=%u work=%u tpg=%u gpu=%.1fms ovf=0x%x bump=%u\n",
+                                outer_attempt, scale, (unsigned long long)stage_cap, p2_workers,
+                                work_count, tpg, att_ms, ctl.overflow_flags, ctl.stage_bump);
+                    }
+                    return ctl;
+                };
+
+                auto check_ctl = [&](const PpExecControl& ctl, bool& got_err,
+                                     bool& got_stage) {
+                    got_err = (ctl.overflow_flags & PP_EXEC_OVF_ERR) != 0u;
+                    got_stage = ((ctl.overflow_flags & PP_EXEC_OVF_STAGE) != 0u) ||
+                                ((uint64_t)ctl.stage_bump > stage_cap);
+                };
+
+                uint32_t large_scale = 1u;
+                if (!large_ids.empty()) {
+                    uint32_t max_large_len = 0u;
+                    for (uint32_t cid : large_ids) {
+                        uint32_t l = chp[cid].src_len;
+                        if (l > max_large_len) max_large_len = l;
+                    }
+                    while (large_scale < 32u &&
+                           (uint64_t)PP2_BASE_CAPS.out * large_scale <
+                               (uint64_t)max_large_len * 2ULL) {
+                        large_scale *= 2u;
+                    }
+                }
+
+                auto run_retry_list = [&](std::vector<uint32_t>&& initial,
+                                          uint32_t start_scale) {
+                    uint32_t retry_scale = start_scale;
+                    std::vector<uint32_t> cur = std::move(initial);
+                    while (!cur.empty() && !need_stage_grow) {
+                        if (retry_scale > 128u) {
+                            fprintf(stderr, "[Metal] pp: pass2 scratch cap exhausted (scale>128)\n");
+                            exit(1);
+                        }
+                        // Bound scratch memory while keeping enough SIMD groups to
+                        // saturate all M4 GPU cores on heavy retry chunks.
+                        PpScratchLayout Lr = build_layout(scale_caps(PP2_BASE_CAPS, retry_scale));
+                        const size_t p2_scratch_budget = 512ULL * 1024ULL * 1024ULL;
+                        size_t bw = p2_scratch_budget / (size_t)Lr.stride;
+                        if (bw < 1u) bw = 1u;
+                        if (bw > 1024u) bw = 1024u;
+                        PpExecControl ctl = run_expand_pass(cur, retry_scale,
+                                                            (uint32_t)bw, 32u, false);
+                        bool got_err = false, got_stage = false;
+                        check_ctl(ctl, got_err, got_stage);
+                        if (got_err) {
+                            fprintf(stderr, "[Metal] pp: pass2 expansion error (ovf=0x%x)\n",
+                                    ctl.overflow_flags);
+                            exit(1);
+                        }
+                        if (got_stage) {
+                            need_stage_grow = true;
+                            break;
+                        }
+                        std::vector<uint32_t> next_retry;
+                        for (uint32_t cid : cur) {
+                            if (out_len_host[cid] == PP2_OUT_RETRY) next_retry.push_back(cid);
+                        }
+                        cur.swap(next_retry);
+                        if (!cur.empty()) retry_scale *= 2u;
+                    }
+                };
+
+                // Pass 2A: normal chunks (<= 12288 bytes) at scale 1, up to 1024 workers.
+                if (!normal_ids.empty()) {
+                    PpExecControl ctl = run_expand_pass(normal_ids, 1u, 1024u, 32u,
+                                                        !stage_initialized);
+                    stage_initialized = true;
+                    bool got_err = false, got_stage = false;
+                    check_ctl(ctl, got_err, got_stage);
+                    if (got_err) {
+                        fprintf(stderr, "[Metal] pp: pass2 expansion error (ovf=0x%x)\n",
+                                ctl.overflow_flags);
+                        exit(1);
+                    }
+                    if (got_stage) {
+                        need_stage_grow = true;
+                    } else {
+                        std::vector<uint32_t> retry_ids;
+                        for (uint32_t cid : normal_ids) {
+                            if (out_len_host[cid] == PP2_OUT_RETRY) retry_ids.push_back(cid);
+                        }
+                        if (getenv("GPUCC_PP_TRACE")) {
+                            uint32_t sumlen = 0u, maxlen = 0u;
+                            for (uint32_t cid : retry_ids) { sumlen += chp[cid].src_len; if (chp[cid].src_len > maxlen) maxlen = chp[cid].src_len; }
+                            fprintf(stderr, "  [retry n] count=%zu src_sum=%u src_max=%u first=%u\n", retry_ids.size(), sumlen, maxlen, retry_ids.empty()?0u:retry_ids[0]);
+                        }
+                        if (!retry_ids.empty()) {
+                            // Heavy macro-dense chunks in large batches need a wide
+                            // scratch arena; jump straight to scale 8 so they are
+                            // expanded once instead of being recomputed at 2x/4x/8x.
+                            run_retry_list(std::move(retry_ids), 8u);
+                        }
+                    }
+                }
+
+                // Pass 2B: large chunks (> 12288 bytes) with pre-sized scratch and <= 64 workers.
+                if (!need_stage_grow && !large_ids.empty()) {
+                    PpExecControl ctl = run_expand_pass(large_ids, large_scale, 64u, 1u,
+                                                        !stage_initialized);
+                    stage_initialized = true;
+                    bool got_err = false, got_stage = false;
+                    check_ctl(ctl, got_err, got_stage);
+                    if (got_err) {
+                        fprintf(stderr, "[Metal] pp: pass2 expansion error (ovf=0x%x)\n",
+                                ctl.overflow_flags);
+                        exit(1);
+                    }
+                    if (got_stage) {
+                        need_stage_grow = true;
+                    } else {
+                        std::vector<uint32_t> retry_ids;
+                        for (uint32_t cid : large_ids) {
+                            if (out_len_host[cid] == PP2_OUT_RETRY) retry_ids.push_back(cid);
+                        }
+                        if (!retry_ids.empty()) {
+                            run_retry_list(std::move(retry_ids),
+                                           std::max<uint32_t>(2u, large_scale * 2u));
+                        }
+                    }
+                }
+
+                if (need_stage_grow) {
+                    if (stage_cap >= 0x7FFFF000ULL) {
+                        fprintf(stderr, "[Metal] pp: stage cap exhausted\n");
+                        exit(1);
+                    }
+                    stage_cap = std::min<uint64_t>(0x7FFFF000ULL,
+                                                   stage_cap * 2ULL + 65536ULL);
+                    if (stage_cap + 16u > 0x80000000ULL) stage_cap = 0x7FFFF000ULL;
+                    continue;
+                }
+
+                // Verify every active chunk completed and sum exact output sizes.
                 uint64_t sum = 0u;
-                for (uint32_t i = 0u; i < total_chunks; i++) sum += ol[i];
+                for (uint32_t i = 0u; i < total_chunks; i++) {
+                    uint32_t l = out_len_host[i];
+                    if (l == PP2_OUT_RETRY) {
+                        fprintf(stderr, "[Metal] pp: pass2 chunk %u left in retry state\n", i);
+                        exit(1);
+                    }
+                    sum += l;
+                }
                 if (sum > (uint64_t)UINT32_MAX) {
                     fprintf(stderr, "[Metal] pp: preprocessed output > 4 GiB\n");
                     exit(1);
                 }
                 total_pp_bytes = (uint32_t)sum;
-                break;
+                p2_done = true;
             }
-            bool progressed = false;
-            if (ovf_scratch) {
-                if (p2_scale >= 128u) {
-                    fprintf(stderr, "[Metal] pp: pass2 scratch cap exhausted (ovf=0x%x)\n", ctl.overflow_flags);
-                    exit(1);
-                }
-                p2_scale *= 2u;
-                C.hint_p2_scale = std::max(C.hint_p2_scale, p2_scale);
-                progressed = true;
-            }
-            if (ovf_stage) {
-                if (stage_cap >= 0x7FFFF000ULL) { fprintf(stderr, "[Metal] pp: stage cap exhausted\n"); exit(1); }
-                stage_cap = std::min<uint64_t>(0x7FFFF000ULL, stage_cap * 2ULL + 65536ULL);
-                progressed = true;
-            }
-            if (!progressed || attempt == 23) {
+            if (!p2_done) {
                 fprintf(stderr, "[Metal] pp: pass2 retries exhausted\n");
                 exit(1);
             }
@@ -600,7 +791,7 @@ static void run_gpu_preprocessor_impl(
         if (out_stats) {
             out_stats->total_chunks = total_chunks;
             out_stats->total_pp_bytes = total_pp_bytes;
-            out_stats->p2_workers = p2_workers;
+            out_stats->p2_workers = max_p2_workers;
             out_stats->peak_p2_scratch_bytes = peak_p2_scratch;
         }
 
