@@ -105,6 +105,43 @@ inline void pp2_scan_literal(thread PpExecState& st, device const uchar* slab, u
     }
 }
 
+// Publish recorded dependencies for a representative chunk into the global
+// dependency pool. Returns nothing; d_rep_meta[rep_slot] always written.
+inline void pp2_publish_rep_deps(thread PpExecState& st, uint rep_slot,
+                                 device PpRepMeta* d_rep_meta,
+                                 device PpDepRec* d_dep_pool,
+                                 device atomic_uint* ctrl,
+                                 constant PpPassParams& pp)
+{
+    if (rep_slot == PP2_REP_NONE_M) return;
+    PpRepMeta meta;
+    meta._pad = 0u;
+    if (st.dep_uncacheable != 0u) {
+        meta.dep_off = 0u;
+        meta.dep_count = 0u;
+        meta.uncacheable = st.dep_uncacheable;
+    } else if (st.dep_used == 0u) {
+        meta.dep_off = 0u;
+        meta.dep_count = 0u;
+        meta.uncacheable = 0u;
+    } else {
+        uint doff = atomic_fetch_add_explicit(ctrl + 3, st.dep_used, memory_order_relaxed);
+        if ((ulong)doff + (ulong)st.dep_used > (ulong)pp.dep_pool_cap) {
+            meta.dep_off = 0u;
+            meta.dep_count = 0u;
+            meta.uncacheable = 16u;
+        } else {
+            for (uint k = 0u; k < st.dep_used; k++) {
+                d_dep_pool[doff + k] = st.dep_tab[st.dep_idx[k]];
+            }
+            meta.dep_off = doff;
+            meta.dep_count = st.dep_used;
+            meta.uncacheable = 0u;
+        }
+    }
+    d_rep_meta[rep_slot] = meta;
+}
+
 kernel void k_pp_expand_chunks(
     device const uchar* vfs_slab [[buffer(0)]],
     constant MetalVfsParams& vp [[buffer(1)]],
@@ -123,6 +160,9 @@ kernel void k_pp_expand_chunks(
     device atomic_uint* ctrl [[buffer(14)]],
     constant PpPassParams& pp [[buffer(15)]],
     device const uint* d_work_ids [[buffer(16)]],
+    device const uint* d_cid_to_rep_slot [[buffer(17)]],
+    device PpRepMeta* d_rep_meta [[buffer(18)]],
+    device PpDepRec* d_dep_pool [[buffer(19)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= pp.p2_workers) return;
@@ -157,6 +197,25 @@ kernel void k_pp_expand_chunks(
     st.caps_cap = layout.cap_caps;
     st.cap_depth = 0u;
 
+    st.dep_tab = (layout.off_dep_tab != 0u)
+        ? (device PpDepRec*)(base + layout.off_dep_tab)
+        : (device PpDepRec*)0;
+    st.dep_idx = (layout.off_dep_idx != 0u)
+        ? (device ushort*)(base + layout.off_dep_idx)
+        : (device ushort*)0;
+    st.dep_used = 0u;
+    st.dep_recording = 0u;
+    st.dep_uncacheable = 0u;
+    if (layout.off_dep_tab != 0u) {
+        // Scratch memory may be dirty from earlier passes: clear the table
+        // once per worker thread before the work loop.
+        PpDepRec z;
+        z.name_hash = 0UL;
+        z.def_id = 0;
+        z.pad = 0u;
+        for (uint di = 0u; di < PP2_DEP_HASH_SLOTS; di++) st.dep_tab[di] = z;
+    }
+
     st.vfs_data = vfs_slab;
     st.vmd_text = vmd_text;
     st.defs = vmd_defs;
@@ -179,6 +238,16 @@ kernel void k_pp_expand_chunks(
         if (wi >= pp.work_count) break;
         uint cid = d_work_ids[wi];
         PpChunk c = d_chunks[cid];
+
+        // Reset only the touched dependency hash slots from the previous chunk.
+        for (uint k = 0u; k < st.dep_used; k++) {
+            st.dep_tab[st.dep_idx[k]].pad = 0u;
+        }
+        st.dep_used = 0u;
+        st.dep_uncacheable = 0u;
+        uint rep_slot = PP2_REP_NONE_M;
+        if (pp.num_followers > 0u) rep_slot = d_cid_to_rep_slot[cid];
+        st.dep_recording = (rep_slot != PP2_REP_NONE_M) ? 1u : 0u;
 
         pp_reset_scratch(st);
         uint tu = c.tu_id;
@@ -346,10 +415,13 @@ kernel void k_pp_expand_chunks(
                             bool maybe_bi = (id_len >= 8u &&
                                              vfs_slab[id_start] == '_' &&
                                              vfs_slab[id_start + 1u] == '_');
+                            if (!bloom_hit) pp_record_dep(st, h, -1);
                             if (!bloom_hit && !maybe_bi) continue;
-                            int def_id = bloom_hit
-                                ? pp_lookup_active_nobloom(st, vfs_slab + id_start, id_len, h)
-                                : -1;
+                            int def_id = -1;
+                            if (bloom_hit) {
+                                def_id = pp_lookup_active_nobloom(st, vfs_slab + id_start, id_len, h);
+                                pp_record_dep(st, h, def_id);
+                            }
                             bool is_bi = maybe_bi &&
                                 pp_is_builtin_defined_name(vfs_slab + id_start, id_len);
                             if (def_id < 0 && !is_bi) continue;
@@ -373,6 +445,7 @@ kernel void k_pp_expand_chunks(
                         if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) { fatal = true; break; }
 
                         uint steps = 0u;
+                        uint prev_fsp = st.frame_sp;
                         while (st.frame_sp > 0u) {
                             if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u || st.err != 0u) {
                                 fatal = true; break;
@@ -383,13 +456,14 @@ kernel void k_pp_expand_chunks(
                                 st.inv_sp == 0u) {
                                 break;
                             }
+                            if (st.frame_sp < prev_fsp) pp_reclaim_pools(st);
+                            prev_fsp = st.frame_sp;
                             uint idx = st.frame_sp - 1u;
                             if (st.frames[idx].kind == (uchar)PF_CONT_M) {
                                 pp_handle_cont(st);
                                 steps++;
                                 continue;
                             }
-                            pp_reclaim_pools(st);
                             PpTok t; ushort fh;
                             if (!pp_pop_next_token(st, t, fh)) { steps++; continue; }
                             pp_process_token(st, t, fh);
@@ -436,6 +510,7 @@ kernel void k_pp_expand_chunks(
                         vfs_slab[c.src_off + c.src_len - 1u] == (uchar)'\n') {
                         d_out_len[cid] = c.src_len;
                         d_stage_off[cid] = 0x80000000u | c.src_off;
+                        pp2_publish_rep_deps(st, rep_slot, d_rep_meta, d_dep_pool, ctrl, pp);
                         continue;
                     }
                     if (run_start < end) {
@@ -462,6 +537,7 @@ kernel void k_pp_expand_chunks(
         if (raw_len == 0u) {
             d_out_len[cid] = 0u;
             d_stage_off[cid] = 0u;
+            pp2_publish_rep_deps(st, rep_slot, d_rep_meta, d_dep_pool, ctrl, pp);
             continue;
         }
         uint is_tu_end = ((c.flags & CHK_TU_END_M) != 0u) ? 1u : 0u;
@@ -484,6 +560,81 @@ kernel void k_pp_expand_chunks(
         for (uint k = raw_len; k < padded; k++) db[k] = (uchar)' ';
         d_out_len[cid] = (is_tu_end != 0u) ? 1u : padded;
         d_stage_off[cid] = soff;
+        pp2_publish_rep_deps(st, rep_slot, d_rep_meta, d_dep_pool, ctrl, pp);
+    }
+}
+
+// ============================================================
+// Phase 2 validator: verify follower TU macro deps == representative
+// ============================================================
+kernel void k_pp_validate_followers(
+    device const VfsMacroDef* vmd_defs [[buffer(0)]],
+    device const PpMacroVer* d_tu_vers [[buffer(1)]],
+    device const ushort* d_tu_htab [[buffer(2)]],
+    device const uint* d_tu_bloom [[buffer(3)]],
+    device const PpChunk* d_chunks [[buffer(4)]],
+    device const PpFollowerDesc* d_followers [[buffer(5)]],
+    device const PpRepMeta* d_rep_meta [[buffer(6)]],
+    device const PpDepRec* d_dep_pool [[buffer(7)]],
+    device uint* d_out_len [[buffer(8)]],
+    device uint* d_stage_off [[buffer(9)]],
+    constant PpPassParams& pp [[buffer(10)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= pp.num_followers) return;
+    PpFollowerDesc fd = d_followers[gid];
+    PpRepMeta rm = d_rep_meta[fd.rep_slot];
+    uint rlen = d_out_len[fd.rcid];
+    if (rm.uncacheable != 0u || rlen == PP2_OUT_RETRY) {
+        d_out_len[fd.fcid] = PP2_OUT_RETRY;
+        d_stage_off[fd.fcid] = 0u;
+        return;
+    }
+
+    PpChunk fc = d_chunks[fd.fcid];
+    uint ftu = fc.tu_id;
+    uint fepoch = fc.epoch;
+    device const PpMacroVer* f_vers = d_tu_vers + (ulong)ftu * (ulong)pp.max_vers_per_tu;
+    device const ushort* f_htab = d_tu_htab + (ulong)ftu * (ulong)PP1_HTAB_CAP;
+    device const uint* f_bloom = d_tu_bloom + (ulong)ftu * (ulong)PP1_BLOOM_WORDS;
+
+    bool ok = true;
+    for (uint k = 0u; k < rm.dep_count; k++) {
+        PpDepRec dep = d_dep_pool[rm.dep_off + k];
+        int actual = -1;
+        if (pp_bloom_test_tu(f_bloom, dep.name_hash)) {
+            uint bucket = (uint)dep.name_hash & (PP1_HTAB_CAP - 1u);
+            ushort cur = f_htab[bucket];
+            ushort tag = (ushort)(dep.name_hash >> 32);
+            bool found = false;
+            for (uint guard = 0u; guard < 128u; guard++) {
+                if (cur == (ushort)PP_HASH_EMPTY_M) break;
+                PpMacroVer mv = f_vers[cur];
+                if (mv.tag16 == tag && mv.def_epoch <= fepoch && fepoch < mv.undef_epoch &&
+                    vmd_defs[mv.def_id].name_hash == dep.name_hash) {
+                    actual = (int)mv.def_id;
+                    found = true;
+                    break;
+                }
+                cur = mv.next;
+            }
+            if (!found && cur != (ushort)PP_HASH_EMPTY_M) {
+                ok = false; // probe chain > 128 -> conservative miss
+                break;
+            }
+        }
+        if (actual != dep.def_id) {
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok) {
+        d_out_len[fd.fcid] = rlen;
+        d_stage_off[fd.fcid] = d_stage_off[fd.rcid];
+    } else {
+        d_out_len[fd.fcid] = PP2_OUT_RETRY;
+        d_stage_off[fd.fcid] = 0u;
     }
 }
 

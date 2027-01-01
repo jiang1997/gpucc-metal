@@ -338,6 +338,11 @@ inline void pp1_bind_exec(thread PpExecState& st, thread Pp1Tbl& tb, thread Pp1C
     st.overflow = 0u;
     st.err = 0u;
     st.pend_valid = 0u;
+    st.dep_tab = (device PpDepRec*)0;
+    st.dep_idx = (device ushort*)0;
+    st.dep_used = 0u;
+    st.dep_recording = 0u;
+    st.dep_uncacheable = 0u;
 }
 
 PP_NOINLINE inline bool pp1_eval_if(thread PpExecState& st, thread Pp1Tbl& tb, thread Pp1Ctx& c,

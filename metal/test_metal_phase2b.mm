@@ -201,7 +201,9 @@ static bool run_differential_case(
     const std::vector<std::string>& tu_paths,
     const std::vector<std::string>& inc_dirs,
     const std::vector<std::string>& defines,
-    const std::vector<std::string>& force_includes = {})
+    const std::vector<std::string>& force_includes = {},
+    MetalFrontendProfile* out_prof = nullptr,
+    std::string* out_pp = nullptr)
 {
     printf("\n--- Differential case: %s ---\n", label.c_str());
     int fails_before = g_fail;
@@ -258,6 +260,10 @@ static bool run_differential_case(
     MetalTokenStreamSoA ts;
     MetalFrontendProfile prof;
     gpu_run_frontend_metal(vfs, d_tus, num_tus, ts, prof);
+    if (out_prof) *out_prof = prof;
+    if (out_pp) {
+        out_pp->assign(ts.d_src ? ts.d_src : "", ts.src_size);
+    }
 
     CpuRefResult ref = cpu_ref_lex_and_index(ref_concat.data(), (uint32_t)ref_concat.size(), num_tus);
     TokenCheckResult tr = compare_tokens_gpu_ref(ts, ref, ref_concat, label);
@@ -666,6 +672,246 @@ static void run_benchmark() {
     run_benchmark_size(500);
 }
 
+// ============================================================
+// Test 3: Pass 2 same-wave chunk dedup cache correctness
+// ============================================================
+static bool run_test_p2_cache() {
+    printf("\n=== Phase 2B Test 3: Pass 2 Same-Wave Cache Correctness ===\n");
+    int fails_before = g_fail;
+    char tmpl[] = "/tmp/gpucc_p2cache_XXXXXX";
+    char* base_c = mkdtemp(tmpl);
+    if (!base_c) { printf("  [FAIL] mkdtemp\n"); g_fail++; return false; }
+    std::string base = real_abs(base_c);
+
+    const std::string identical_h =
+        "#ifndef IDENTICAL_H\n"
+        "#define IDENTICAL_H 1\n"
+        "#define ID_BASE 7\n"
+        "#define ID_ADD(a, b) ((a) + (b))\n"
+        "#define ID_MUL(a, b) ((a) * (b))\n"
+        "#define ID_NEST(x) ID_ADD(ID_MUL(x, ID_BASE), 3)\n"
+        "#define ID_VAL_1 11\n"
+        "#define ID_CAT(a, b) a ## b\n"
+        "#define ID_STR(x) #x\n"
+        "struct IdRec { int a; int b; };\n"
+        "static inline int id_fn(int x) {\n"
+        "    int r = ID_NEST(x);\n"
+        "    r += ID_ADD(x, ID_MUL(x, ID_BASE));\n"
+        "    r += ID_CAT(ID_VAL_, 1);\n"
+        "    const char *s = ID_STR(identical_marker);\n"
+        "    (void)s;\n"
+        "    return r;\n"
+        "}\n"
+        "#endif\n";
+    write_text(base + "/identical.h", identical_h);
+
+    // (1) Identical header included by 4 TUs with identical macros -> all
+    // followers must hit the cache.
+    {
+        std::vector<std::string> tus;
+        for (int i = 0; i < 4; i++) {
+            std::string p = base + "/id_tu" + std::to_string(i) + ".c";
+            std::string src = "#include <identical.h>\nint id_entry_" + std::to_string(i) +
+                              "(int x) { return id_fn(x) + " + std::to_string(i) + "; }\n";
+            write_text(p, src);
+            tus.push_back(p);
+        }
+        MetalFrontendProfile prof{};
+        run_differential_case("p2cache_identical_4tu", tus, {base}, {}, {}, &prof);
+        printf("  [cache] identical_4tu: reps=%u followers=%u hits=%u\n",
+               prof.p2_reps, prof.p2_followers, prof.p2_cache_hits);
+        check_cond(prof.p2_reps > 0u, "identical_4tu: cache produced representatives");
+        check_cond(prof.p2_followers > 0u, "identical_4tu: cache produced followers");
+        check_cond(prof.p2_cache_hits == prof.p2_followers,
+                   "identical_4tu: all followers cache-hit");
+    }
+
+    // (2) Negative dependency invalidation: TU1 defines a macro that TU0 does
+    // not define; header chunk referencing it must MISS in TU1.
+    {
+        const std::string neg_h =
+            "#ifndef NEG_COMMON_H\n"
+            "#define NEG_COMMON_H 1\n"
+            "#define NEG_ADD(a, b) ((a) + (b))\n"
+            "static inline int neg_fn(int x) {\n"
+            "    int r = NEG_ADD(x, TU_EXTRA_MACRO);\n"
+            "    return r;\n"
+            "}\n"
+            "#endif\n";
+        write_text(base + "/neg_common.h", neg_h);
+        write_text(base + "/neg_tu0.c",
+                   "#include <neg_common.h>\nint neg0(int x) { return neg_fn(x); }\n");
+        write_text(base + "/neg_tu1.c",
+                   "#define TU_EXTRA_MACRO 42\n"
+                   "#include <neg_common.h>\nint neg1(int x) { return neg_fn(x); }\n");
+        MetalFrontendProfile prof{};
+        run_differential_case("p2cache_negative_dep",
+                              {base + "/neg_tu0.c", base + "/neg_tu1.c"},
+                              {base}, {}, {}, &prof);
+        printf("  [cache] negative_dep: reps=%u followers=%u hits=%u\n",
+               prof.p2_reps, prof.p2_followers, prof.p2_cache_hits);
+        check_cond(prof.p2_followers > 0u, "negative_dep: followers present");
+        check_cond(prof.p2_cache_hits < prof.p2_followers,
+                   "negative_dep: negative dependency caused a cache miss");
+    }
+
+    // (3) Positive dependency invalidation: TU1 redefines FOO differently;
+    // header chunk using FOO must MISS.
+    {
+        const std::string pos_h =
+            "#ifndef POS_COMMON_H\n"
+            "#define POS_COMMON_H 1\n"
+            "#define POS_MUL(a, b) ((a) * (b))\n"
+            "static inline int pos_fn(int x) {\n"
+            "    int r = POS_MUL(x, FOO);\n"
+            "    return r + FOO;\n"
+            "}\n"
+            "#endif\n";
+        write_text(base + "/pos_cfg.h", "#define FOO 1\n");
+        write_text(base + "/pos_common.h", pos_h);
+        write_text(base + "/pos_tu0.c",
+                   "#include <pos_cfg.h>\n"
+                   "#include <pos_common.h>\n"
+                   "int pos0(int x) { return pos_fn(x); }\n");
+        write_text(base + "/pos_tu1.c",
+                   "#include <pos_cfg.h>\n"
+                   "#undef FOO\n"
+                   "#define FOO 99\n"
+                   "#include <pos_common.h>\n"
+                   "int pos1(int x) { return pos_fn(x); }\n");
+        MetalFrontendProfile prof{};
+        run_differential_case("p2cache_positive_dep",
+                              {base + "/pos_tu0.c", base + "/pos_tu1.c"},
+                              {base}, {}, {}, &prof);
+        printf("  [cache] positive_dep: reps=%u followers=%u hits=%u\n",
+               prof.p2_reps, prof.p2_followers, prof.p2_cache_hits);
+        check_cond(prof.p2_followers > 0u, "positive_dep: followers present");
+        check_cond(prof.p2_cache_hits < prof.p2_followers,
+                   "positive_dep: redefined macro caused a cache miss");
+    }
+
+    // (4) Volatile builtin __COUNTER__: representative must be uncacheable and
+    // followers must fall back to expansion (MISS) with identical output.
+    {
+        const std::string cnt_h =
+            "#ifndef CNT_H\n"
+            "#define CNT_H 1\n"
+            "#define C_ONE 1\n"
+            "static inline int cnt_fn(int x) {\n"
+            "    int a = __COUNTER__;\n"
+            "    int b = __COUNTER__;\n"
+            "    return a * 10 + b + C_ONE + x;\n"
+            "}\n"
+            "#endif\n";
+        write_text(base + "/cnt_common.h", cnt_h);
+        write_text(base + "/cnt_tu0.c",
+                   "#include <cnt_common.h>\nint cnt0(int x) { return cnt_fn(x); }\n");
+        write_text(base + "/cnt_tu1.c",
+                   "#include <cnt_common.h>\nint cnt1(int x) { return cnt_fn(x); }\n");
+        MetalFrontendProfile prof{};
+        run_differential_case("p2cache_counter",
+                              {base + "/cnt_tu0.c", base + "/cnt_tu1.c"},
+                              {base}, {}, {}, &prof);
+        printf("  [cache] counter: reps=%u followers=%u hits=%u\n",
+               prof.p2_reps, prof.p2_followers, prof.p2_cache_hits);
+        check_cond(prof.p2_followers > 0u, "counter: followers present");
+        check_cond(prof.p2_cache_hits < prof.p2_followers,
+                   "counter: volatile __COUNTER__ forced a miss");
+    }
+
+    // (5) Nested macro + ## token-pasting transitive dependency changed in TU1.
+    {
+        const std::string paste_h =
+            "#ifndef PASTE_H\n"
+            "#define PASTE_H 1\n"
+            "#define CAT2(a, b) a ## b\n"
+            "#define MAKE_NAME(a, b) CAT2(a, b)\n"
+            "#define VAL_1 11\n"
+            "#define VAL_2 22\n"
+            "#define PREFIX 5\n"
+            "static inline int paste_fn(int x) {\n"
+            "    int r = CAT2(VAL_, PASTE_SUFFIX);\n"
+            "    r += MAKE_NAME(VAL_, PASTE_SUFFIX);\n"
+            "    r += PREFIX;\n"
+            "    return r + x;\n"
+            "}\n"
+            "#endif\n";
+        write_text(base + "/paste_cfg.h",
+                   "#define PASTE_SUFFIX 1\n#define PREFIX 5\n");
+        write_text(base + "/paste_common.h", paste_h);
+        write_text(base + "/paste_tu0.c",
+                   "#include <paste_cfg.h>\n"
+                   "#include <paste_common.h>\n"
+                   "int paste0(int x) { return paste_fn(x); }\n");
+        write_text(base + "/paste_tu1.c",
+                   "#include <paste_cfg.h>\n"
+                   "#undef PASTE_SUFFIX\n"
+                   "#define PASTE_SUFFIX 2\n"
+                   "#include <paste_common.h>\n"
+                   "int paste1(int x) { return paste_fn(x); }\n");
+        MetalFrontendProfile prof{};
+        run_differential_case("p2cache_paste_dep",
+                              {base + "/paste_tu0.c", base + "/paste_tu1.c"},
+                              {base}, {}, {}, &prof);
+        printf("  [cache] paste_dep: reps=%u followers=%u hits=%u\n",
+               prof.p2_reps, prof.p2_followers, prof.p2_cache_hits);
+        check_cond(prof.p2_followers > 0u, "paste_dep: followers present");
+        check_cond(prof.p2_cache_hits < prof.p2_followers,
+                   "paste_dep: token-paste dependency change caused a miss");
+    }
+
+    // (6) GPUCC_NO_P2_CACHE disabled vs enabled -> byte-identical preprocessed
+    // output (and both match clang -E).
+    {
+        const std::string parity_h =
+            "#ifndef PARITY_H\n"
+            "#define PARITY_H 1\n"
+            "#define PAR_STEP 4\n"
+            "#define PAR_MUL(a, b) ((a) * (b))\n"
+            "static inline int par_helper(int x) { return PAR_MUL(x, PAR_STEP); }\n"
+            "#define PAR_SEP 1\n"
+            "static inline int par_fn(int x) {\n"
+            "    int r = PAR_MUL(x, PAR_STEP);\n"
+            "    r += PARITY_TWEAK;\n"
+            "    return r + par_helper(x);\n"
+            "}\n"
+            "#endif\n";
+        write_text(base + "/parity_common.h", parity_h);
+        write_text(base + "/parity_tu0.c",
+                   "#include <parity_common.h>\nint par0(int x) { return par_fn(x); }\n");
+        write_text(base + "/parity_tu1.c",
+                   "#define PARITY_TWEAK 42\n"
+                   "#include <parity_common.h>\n"
+                   "int par1(int x) { return par_fn(x); }\n");
+        std::vector<std::string> tus = {base + "/parity_tu0.c", base + "/parity_tu1.c"};
+
+        unsetenv("GPUCC_NO_P2_CACHE");
+        MetalFrontendProfile prof_on{};
+        std::string pp_on;
+        run_differential_case("p2cache_parity_enabled", tus, {base}, {}, {}, &prof_on, &pp_on);
+        printf("  [cache] parity enabled: reps=%u followers=%u hits=%u\n",
+               prof_on.p2_reps, prof_on.p2_followers, prof_on.p2_cache_hits);
+        check_cond(prof_on.p2_followers > 0u, "parity: cache followers present when enabled");
+
+        setenv("GPUCC_NO_P2_CACHE", "1", 1);
+        MetalFrontendProfile prof_off{};
+        std::string pp_off;
+        run_differential_case("p2cache_parity_disabled", tus, {base}, {}, {}, &prof_off, &pp_off);
+        unsetenv("GPUCC_NO_P2_CACHE");
+        printf("  [cache] parity disabled: reps=%u followers=%u hits=%u\n",
+               prof_off.p2_reps, prof_off.p2_followers, prof_off.p2_cache_hits);
+        check_cond(prof_off.p2_followers == 0u && prof_off.p2_reps == 0u,
+                   "parity: cache skipped when GPUCC_NO_P2_CACHE=1");
+        check_cond(pp_on.size() == pp_off.size() && pp_on == pp_off,
+                   "parity: cache-enabled output byte-identical to cache-disabled");
+    }
+
+    rm_rf(base);
+    bool pass = (g_fail == fails_before);
+    printf("Test 3: %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 int main(int argc, char** argv) {
     bool bench = (argc > 1 && strcmp(argv[1], "--bench") == 0);
     if (bench) {
@@ -678,6 +924,7 @@ int main(int argc, char** argv) {
     printf("============================================================\n");
     run_test_torture();
     run_test_regressions();
+    run_test_p2_cache();
     run_test_real_files();
     printf("\n============================================================\n");
     if (g_fail == 0) {

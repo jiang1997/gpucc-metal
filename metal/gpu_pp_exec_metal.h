@@ -10,6 +10,9 @@ struct MetalPpExecStats {
     uint32_t total_pp_bytes = 0;
     uint32_t p2_workers = 0;
     uint64_t peak_p2_scratch_bytes = 0;
+    uint32_t p2_reps = 0;
+    uint32_t p2_followers = 0;
+    uint32_t p2_cache_hits = 0;
 };
 
 // Runs GPU Preprocessor Pass 1 (directive skeleton) and Pass 2 (parallel

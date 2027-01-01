@@ -29,6 +29,34 @@ constant uint CHK_NORMAL_M        = 0u;
 constant uint CHK_RAW_COPY_SAFE_M = 1u << 0;
 constant uint CHK_TU_END_M        = 1u << 1;
 constant uint CHK_PRAGMA_RAW_M    = 1u << 2;
+constant uint CHK_STITCHED_M      = 1u << 3;
+
+constant uint PP2_DEP_HASH_SLOTS     = 1024u;
+constant uint PP2_MAX_DEPS_PER_CHUNK = 512u;
+constant uint PP2_REP_NONE_M         = 0xFFFFFFFFu;
+
+struct PpDepRec {
+    ulong name_hash;
+    int   def_id;
+    uint  pad;
+};
+static_assert(sizeof(PpDepRec) == 16, "PpDepRec layout mismatch with C++");
+
+struct PpRepMeta {
+    uint dep_off;
+    uint dep_count;
+    uint uncacheable;
+    uint _pad;
+};
+static_assert(sizeof(PpRepMeta) == 16, "PpRepMeta layout mismatch with C++");
+
+struct PpFollowerDesc {
+    uint fcid;
+    uint rcid;
+    uint rep_slot;
+    uint _pad;
+};
+static_assert(sizeof(PpFollowerDesc) == 16, "PpFollowerDesc layout mismatch with C++");
 
 enum PpTokKindM {
     PT_IDENT_M = 1,
@@ -148,14 +176,16 @@ struct PpScratchLayout {
     uint off_out;    uint cap_out;
     uint off_caps;   uint cap_caps;
     uint off_path;   uint cap_path;
+    uint off_dep_tab;
+    uint off_dep_idx;
 };
-static_assert(sizeof(PpScratchLayout) == 84, "PpScratchLayout layout mismatch with C++");
+static_assert(sizeof(PpScratchLayout) == 92, "PpScratchLayout layout mismatch with C++");
 
 struct PpExecControl {
     uint stage_bump;
     uint overflow_flags;
     uint next_chunk;
-    uint reserved;
+    uint dep_bump;
 };
 static_assert(sizeof(PpExecControl) == 16, "PpExecControl layout mismatch with C++");
 
@@ -169,8 +199,10 @@ struct PpPassParams {
     uint stage_cap;
     uint work_count;
     uint p2_workers;
+    uint dep_pool_cap;
+    uint num_followers;
 };
-static_assert(sizeof(PpPassParams) == 36, "PpPassParams layout mismatch with C++");
+static_assert(sizeof(PpPassParams) == 44, "PpPassParams layout mismatch with C++");
 
 // ============================================================
 // Worker execution state (all pointers are device address space)
@@ -241,9 +273,45 @@ struct PpExecState {
     PpTok  pend_tok;
     ushort pend_hide;
     uint   pend_valid;
+
+    // Pass 2 same-wave cache dependency recording (fixed 17 KB per worker,
+    // only touched when expanding a representative chunk).
+    device PpDepRec* dep_tab;
+    device ushort*   dep_idx;
+    uint             dep_used;
+    uint             dep_recording;
+    uint             dep_uncacheable;
 };
 
 #define PP_NOINLINE __attribute__((noinline))
+
+inline void pp_record_dep(thread PpExecState& st, ulong h, int def_id) {
+    if (st.dep_recording == 0u || st.dep_uncacheable != 0u) return;
+    uint mask = PP2_DEP_HASH_SLOTS - 1u;
+    uint slot = (uint)(h ^ (h >> 32)) & mask;
+    for (uint probe = 0u; probe < 16u; probe++) {
+        uint idx = (slot + probe) & mask;
+        PpDepRec cur = st.dep_tab[idx];
+        if (cur.pad == 0u) {
+            if (st.dep_used >= PP2_MAX_DEPS_PER_CHUNK) {
+                st.dep_uncacheable |= 2u;
+                return;
+            }
+            PpDepRec nr;
+            nr.name_hash = h;
+            nr.def_id = def_id;
+            nr.pad = 1u;
+            st.dep_tab[idx] = nr;
+            st.dep_idx[st.dep_used++] = (ushort)idx;
+            return;
+        }
+        if (cur.name_hash == h) {
+            if (cur.def_id != def_id) st.dep_uncacheable |= 8u; // defensive
+            return;
+        }
+    }
+    st.dep_uncacheable |= 4u; // probe chain > 16 -> graceful fallback
+}
 
 // ============================================================
 // Small helpers
@@ -735,11 +803,15 @@ inline void pp_reclaim_pools(thread PpExecState& st) {
         if (hh != (ushort)PP_HIDE_EMPTY_M && (uint)hh + 1u > max_h) max_h = (uint)hh + 1u;
     }
     if (max_tok < st.tok_used) st.tok_used = max_tok;
-    for (uint ti = 0u; ti < st.tok_used; ti++) {
-        ushort hh = st.tok[ti].hide_head;
-        if (hh != (ushort)PP_HIDE_EMPTY_M && (uint)hh + 1u > max_h) max_h = (uint)hh + 1u;
+    if (st.tok_used == 0u) {
+        if (max_h < st.hide_used) st.hide_used = max_h;
+    } else if (st.hide_used >= (st.hide_cap >> 1)) {
+        for (uint ti = 0u; ti < st.tok_used; ti++) {
+            ushort hh = st.tok[ti].hide_head;
+            if (hh != (ushort)PP_HIDE_EMPTY_M && (uint)hh + 1u > max_h) max_h = (uint)hh + 1u;
+        }
+        if (max_h < st.hide_used) st.hide_used = max_h;
     }
-    if (max_h < st.hide_used) st.hide_used = max_h;
 }
 
 PP_NOINLINE inline bool pp_pop_next_token(thread PpExecState& st, PpTok& out, ushort& out_hide) {
@@ -817,8 +889,13 @@ PP_NOINLINE inline int pp_lookup_active_nobloom(thread PpExecState& st, device c
 }
 
 PP_NOINLINE inline int pp_lookup_macro_by_name(thread PpExecState& st, device const uchar* name, uint len, ulong h) {
-    if (!pp_bloom_test_tu(st.bloom, h)) return -1;
-    return pp_lookup_active_nobloom(st, name, len, h);
+    if (!pp_bloom_test_tu(st.bloom, h)) {
+        pp_record_dep(st, h, -1);
+        return -1;
+    }
+    int did = pp_lookup_active_nobloom(st, name, len, h);
+    pp_record_dep(st, h, did);
+    return did;
 }
 
 PP_NOINLINE inline int pp_lookup_macro_tok(thread PpExecState& st, PpTok t) {
@@ -874,7 +951,7 @@ inline void pp_emit_tok(thread PpExecState& st, PpTok t, ushort base_hide) {
             return;
         }
         PpTok c = t;
-        if (base_hide != (ushort)PP_HIDE_EMPTY_M) {
+        if (t.kind == (uchar)PT_IDENT_M && base_hide != (ushort)PP_HIDE_EMPTY_M) {
             c.hide_head = pp_eff_hide(st, t.hide_head, base_hide);
         }
         st.cap_tok[st.cap_used++] = c;
@@ -1364,12 +1441,10 @@ PP_NOINLINE inline bool pp_collect_and_start_call(thread PpExecState& st, PpTok 
         }
         if (is_cm && depth == 1u) {
             if (is_var && cur_arg >= named) {
-                // comma belongs to __VA_ARGS__ / named variadic arg
+                // comma belongs to __VA_ARGS__ / named variadic arg (non-ident: no hideset needed)
                 if (cur_arg < total_slots) {
-                    PpTok cm = tk;
-                    cm.hide_head = pp_eff_hide(st, tk.hide_head, fh);
                     if (st.tok_used >= st.tok_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 19); return false; }
-                    st.tok[st.tok_used++] = cm;
+                    st.tok[st.tok_used++] = tk;
                     cur_cnt++;
                 }
                 continue;
@@ -1384,8 +1459,10 @@ PP_NOINLINE inline bool pp_collect_and_start_call(thread PpExecState& st, PpTok 
             saw_comma = true;
             continue;
         }
-        // Append token to current argument range (merge frame hide).
-        tk.hide_head = pp_eff_hide(st, tk.hide_head, fh);
+        // Append token to current argument range (merge frame hide only for identifiers).
+        if (tk.kind == (uchar)PT_IDENT_M) {
+            tk.hide_head = pp_eff_hide(st, tk.hide_head, fh);
+        }
         if (st.tok_used >= st.tok_cap) { st.overflow |= PP_EXEC_OVF_SCRATCH | (1u << 20); return false; }
         st.tok[st.tok_used++] = tk;
         if (cur_arg < total_slots) cur_cnt++;
@@ -1558,6 +1635,7 @@ PP_NOINLINE inline void pp_process_token(thread PpExecState& st, PpTok t, ushort
             pp_emit_builtin_file(st, t, frame_hide);
             return;
         } else if (pp_is_builtin_counter(name, nlen)) {
+            st.dep_uncacheable = 1u; // volatile builtin: never deduplicate
             uint v = st.counter_val++;
             pp_emit_builtin_number(st, t, frame_hide, (ulong)v);
             return;
@@ -1588,15 +1666,17 @@ PP_NOINLINE inline void pp_process_token(thread PpExecState& st, PpTok t, ushort
 // ============================================================
 PP_NOINLINE inline void pp_run_expander(thread PpExecState& st) {
     uint guard = 0u;
+    uint prev_fsp = st.frame_sp;
     while (st.frame_sp > 0u) {
         if ((st.overflow & PP_EXEC_OVF_SCRATCH) != 0u) return;
         if (st.err != 0u) return;
+        if (st.frame_sp < prev_fsp) pp_reclaim_pools(st);
+        prev_fsp = st.frame_sp;
         uint idx = st.frame_sp - 1u;
         if (st.frames[idx].kind == (uchar)PF_CONT_M) {
             pp_handle_cont(st);
             continue;
         }
-        pp_reclaim_pools(st);
         PpTok t; ushort fh;
         if (!pp_pop_next_token(st, t, fh)) continue;
         pp_process_token(st, t, fh);

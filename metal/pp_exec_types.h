@@ -36,6 +36,35 @@ static constexpr uint32_t CHK_NORMAL           = 0u;
 static constexpr uint32_t CHK_RAW_COPY_SAFE    = 1u << 0;
 static constexpr uint32_t CHK_TU_END           = 1u << 1;
 static constexpr uint32_t CHK_PRAGMA_RAW       = 1u << 2;
+static constexpr uint32_t CHK_STITCHED         = 1u << 3;
+
+// Pass 2 same-wave deduplication dependency recording (mirrored in MSL).
+static constexpr uint32_t PP2_DEP_HASH_SLOTS    = 1024u; // per-worker open-addressed dedup table (16 KB)
+static constexpr uint32_t PP2_MAX_DEPS_PER_CHUNK = 512u;
+static constexpr uint32_t PP2_REP_NONE          = 0xFFFFFFFFu;
+
+struct PpDepRec {
+    uint64_t name_hash;
+    int32_t  def_id;     // >= 0: active VfsMacroDef index; -1: negative dependency (not active)
+    uint32_t pad;        // 1 = occupied in worker scratch table, 0 = empty
+};
+static_assert(sizeof(PpDepRec) == 16, "PpDepRec layout");
+
+struct PpRepMeta {
+    uint32_t dep_off;      // start index in global d_dep_pool
+    uint32_t dep_count;    // number of recorded PpDepRec entries
+    uint32_t uncacheable;  // 1 if volatile builtin (__COUNTER__), >512 deps, hash full, or pool full
+    uint32_t _pad;
+};
+static_assert(sizeof(PpRepMeta) == 16, "PpRepMeta layout");
+
+struct PpFollowerDesc {
+    uint32_t fcid;     // follower chunk index in d_chunks
+    uint32_t rcid;     // representative chunk index in d_chunks
+    uint32_t rep_slot; // index in d_rep_meta
+    uint32_t _pad;
+};
+static_assert(sizeof(PpFollowerDesc) == 16, "PpFollowerDesc layout");
 
 // Compact 16-byte per-TU epoch-stamped macro version entry.
 struct PpMacroVer {
@@ -89,6 +118,9 @@ struct MetalFrontendProfile {
     uint32_t total_chunks;
     uint32_t p2_workers;
     uint64_t peak_p2_scratch_bytes;
+    uint32_t p2_reps;
+    uint32_t p2_followers;
+    uint32_t p2_cache_hits;
 };
 
 // ============================================================
@@ -195,15 +227,17 @@ struct PpScratchLayout {
     uint32_t off_out;    uint32_t cap_out;
     uint32_t off_caps;   uint32_t cap_caps;
     uint32_t off_path;   uint32_t cap_path;
+    uint32_t off_dep_tab; // fixed PP2_DEP_HASH_SLOTS entries (0 for Pass 1)
+    uint32_t off_dep_idx; // fixed PP2_MAX_DEPS_PER_CHUNK entries (0 for Pass 1)
 };
-static_assert(sizeof(PpScratchLayout) == 84, "PpScratchLayout layout");
+static_assert(sizeof(PpScratchLayout) == 92, "PpScratchLayout layout");
 
 // Control block for Pass 2 expansion retries (shared/unified memory).
 struct PpExecControl {
     uint32_t stage_bump;     // atomic aligned bump in d_stage
     uint32_t overflow_flags; // bit0 = scratch overflow, bit1 = stage overflow
     uint32_t next_chunk;     // atomic work-stealing chunk cursor
-    uint32_t reserved;
+    uint32_t dep_bump;       // atomic bump in d_dep_pool
 };
 static_assert(sizeof(PpExecControl) == 16, "PpExecControl layout");
 
@@ -218,5 +252,7 @@ struct PpPassParams {
     uint32_t stage_cap;
     uint32_t work_count;
     uint32_t p2_workers;
+    uint32_t dep_pool_cap;   // max PpDepRec entries in d_dep_pool
+    uint32_t num_followers;  // validator follower count (0 = cache inactive)
 };
-static_assert(sizeof(PpPassParams) == 36, "PpPassParams layout");
+static_assert(sizeof(PpPassParams) == 44, "PpPassParams layout");

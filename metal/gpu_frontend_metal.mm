@@ -50,6 +50,9 @@ void gpu_run_frontend_metal(
     prof.total_pp_bytes = ts.src_size;
     prof.p2_workers = stats.p2_workers;
     prof.peak_p2_scratch_bytes = stats.peak_p2_scratch_bytes;
+    prof.p2_reps = stats.p2_reps;
+    prof.p2_followers = stats.p2_followers;
+    prof.p2_cache_hits = stats.p2_cache_hits;
 
     // 12-state DFA lexer + token classifier.
     double dfa_ms = 0.0, tok_ms = 0.0;
