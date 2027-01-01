@@ -57,6 +57,7 @@ struct MetalVfsParams {
 
 static_assert(sizeof(MetalVfsParams) == 112, "MetalVfsParams layout");
 
+#ifdef __OBJC__
 // Unified-memory VFS. Non-copyable, movable.
 struct MetalVfs {
     MetalBuffer slab;
@@ -225,3 +226,4 @@ inline std::vector<int32_t> vfs_build_and_upload(
     return b.build_and_upload(tu_paths, user_inc_dirs, builtin_inc_dir,
                               cli_defines, out_vfs, force_includes, nostdinc);
 }
+#endif // __OBJC__

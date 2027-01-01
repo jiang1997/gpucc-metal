@@ -1,6 +1,10 @@
+#ifdef __METAL_VERSION__
 #include <metal_stdlib>
+#endif
 #include "decl_common.metal"
+#ifdef __METAL_VERSION__
 using namespace metal;
+#endif
 
 constant uint DECL_MAX_WORKERS = 512u;
 
@@ -3611,44 +3615,35 @@ inline uint decl_infer_simple_type(device DeclEnv* E, uint pos, uint end_pos) {
 }
 
 // ============================================================
-// Main GPU Decl Pass Kernel (1 thread per TU)
+// Per-TU Decl Pass body, shared between the GPU kernel and the
+// native CPU multi-threaded UMA runner (single source of truth).
 // ============================================================
-kernel void k_decl_pass_metal(
-    device const uchar* tok_kind [[buffer(0)]],
-    device const uint* tok_off [[buffer(1)]],
-    device const uint* tok_len [[buffer(2)]],
-    device const ulong* tok_val [[buffer(3)]],
-    device const ushort* tok_flags [[buffer(4)]],
-    device const uint* tok_match [[buffer(5)]],
-    device const uchar* src [[buffer(6)]],
-    device const TuDesc* tus [[buffer(7)]],
-    device DeclTuSlice* slices [[buffer(8)]],
-    device TypeRec* types_all [[buffer(9)]],
-    device FieldRec* fields_all [[buffer(10)]],
-    device FuncParamRec* params_all [[buffer(11)]],
-    device SymRec* syms_all [[buffer(12)]],
-    device uchar* synth_all [[buffer(13)]],
-    device uchar* rodata_all [[buffer(14)]],
-    device uchar* data_all [[buffer(15)]],
-    device DeclDataReloc* drel_all [[buffer(16)]],
-    device FuncJob* jobs_all [[buffer(17)]],
-    device int32_t* sym_hash_all [[buffer(18)]],
-    device int32_t* tag_hash_all [[buffer(19)]],
-    device uchar* scratch_all [[buffer(20)]],
-    constant uint& num_tus [[buffer(21)]],
-    device Arm64AggClass* agg_all [[buffer(22)]],
-    device const uint* tu_order [[buffer(23)]],
-    device atomic_uint* next_tu [[buffer(24)]],
-    constant uint& num_workers [[buffer(25)]],
-    uint gid [[thread_position_in_grid]])
+inline void decl_pass_run_tu(
+    device const uchar* tok_kind,
+    device const uint* tok_off,
+    device const uint* tok_len,
+    device const ulong* tok_val,
+    device const ushort* tok_flags,
+    device const uint* tok_match,
+    device const uchar* src,
+    device const TuDesc* tus,
+    device DeclTuSlice* slices,
+    device TypeRec* types_all,
+    device FieldRec* fields_all,
+    device FuncParamRec* params_all,
+    device SymRec* syms_all,
+    device uchar* synth_all,
+    device uchar* rodata_all,
+    device uchar* data_all,
+    device DeclDataReloc* drel_all,
+    device FuncJob* jobs_all,
+    device int32_t* sym_hash_all,
+    device int32_t* tag_hash_all,
+    device Arm64AggClass* agg_all,
+    uint tu_id,
+    device DeclScratch* S,
+    bool classify_inline)
 {
-    if (gid >= num_workers) return;
-    device uchar* scratch_tu = scratch_all + (ulong)gid * (ulong)DECL_TU_SCRATCH_BYTES;
-    device DeclScratch* S = (device DeclScratch*)scratch_tu;
-    for (;;) {
-    uint ord = atomic_fetch_add_explicit(next_tu, 1u, memory_order_relaxed);
-    if (ord >= num_tus) break;
-    uint tu_id = tu_order[ord];
     device DeclTuSlice* sl = &slices[tu_id];
     TuDesc tu = tus[tu_id];
     // zero scratch header fields (task queue/chunks/levels/results)
@@ -4527,11 +4522,65 @@ kernel void k_decl_pass_metal(
     decl_drain_tasks(E);
     // finalize deferred tentative definitions into __bss
     if (sl->error_code == 0) decl_finalize_tentatives(E);
-    // fill agg_classes placeholders (computed by k_classify_types_metal)
-    for (uint i = 0u; i < sl->num_types; i++) {
-        Arm64AggClass c; c.kind = (uchar)A64_AGG_NONE; c.count = 0u; c._pad0 = 0u;
-        agg_all[sl->type_base + i] = c;
+    if (classify_inline) {
+        // CPU UMA path: classify aggregates while types/fields are hot in cache.
+        uint nty = (sl->num_types < sl->type_cap) ? sl->num_types : sl->type_cap;
+        for (uint i = 0u; i < nty; i++) {
+            agg_all[sl->type_base + i] = classify_arm64_agg(E->types, E->fields, i);
+        }
+    } else {
+        // GPU path: fill agg_classes placeholders (computed by k_classify_types_metal)
+        for (uint i = 0u; i < sl->num_types; i++) {
+            Arm64AggClass c; c.kind = (uchar)A64_AGG_NONE; c.count = 0u; c._pad0 = 0u;
+            agg_all[sl->type_base + i] = c;
+        }
     }
+}
+
+#ifdef __METAL_VERSION__
+// ============================================================
+// Main GPU Decl Pass Kernel (1 thread per TU)
+// ============================================================
+kernel void k_decl_pass_metal(
+    device const uchar* tok_kind [[buffer(0)]],
+    device const uint* tok_off [[buffer(1)]],
+    device const uint* tok_len [[buffer(2)]],
+    device const ulong* tok_val [[buffer(3)]],
+    device const ushort* tok_flags [[buffer(4)]],
+    device const uint* tok_match [[buffer(5)]],
+    device const uchar* src [[buffer(6)]],
+    device const TuDesc* tus [[buffer(7)]],
+    device DeclTuSlice* slices [[buffer(8)]],
+    device TypeRec* types_all [[buffer(9)]],
+    device FieldRec* fields_all [[buffer(10)]],
+    device FuncParamRec* params_all [[buffer(11)]],
+    device SymRec* syms_all [[buffer(12)]],
+    device uchar* synth_all [[buffer(13)]],
+    device uchar* rodata_all [[buffer(14)]],
+    device uchar* data_all [[buffer(15)]],
+    device DeclDataReloc* drel_all [[buffer(16)]],
+    device FuncJob* jobs_all [[buffer(17)]],
+    device int32_t* sym_hash_all [[buffer(18)]],
+    device int32_t* tag_hash_all [[buffer(19)]],
+    device uchar* scratch_all [[buffer(20)]],
+    constant uint& num_tus [[buffer(21)]],
+    device Arm64AggClass* agg_all [[buffer(22)]],
+    device const uint* tu_order [[buffer(23)]],
+    device atomic_uint* next_tu [[buffer(24)]],
+    constant uint& num_workers [[buffer(25)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= num_workers) return;
+    device uchar* scratch_tu = scratch_all + (ulong)gid * (ulong)DECL_TU_SCRATCH_BYTES;
+    device DeclScratch* S = (device DeclScratch*)scratch_tu;
+    for (;;) {
+        uint ord = atomic_fetch_add_explicit(next_tu, 1u, memory_order_relaxed);
+        if (ord >= num_tus) break;
+        uint tu_id = tu_order[ord];
+        decl_pass_run_tu(tok_kind, tok_off, tok_len, tok_val, tok_flags, tok_match,
+                         src, tus, slices, types_all, fields_all, params_all, syms_all,
+                         synth_all, rodata_all, data_all, drel_all, jobs_all,
+                         sym_hash_all, tag_hash_all, agg_all, tu_id, S, false);
     }
 }
 
@@ -4553,3 +4602,4 @@ kernel void k_classify_types_metal(
     Arm64AggClass c = classify_arm64_agg(types, fields, gid.x);
     agg_all[sl.type_base + gid.x] = c;
 }
+#endif // __METAL_VERSION__

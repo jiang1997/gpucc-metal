@@ -2,6 +2,9 @@ CC := /usr/bin/clang++
 CXXFLAGS := -ObjC++ -std=c++17 -O3 -Wall -Wextra \
             -DMETAL_SRC_DIR='"$(CURDIR)"' \
             -DGPUCC_REPO_DIR='"$(abspath $(CURDIR)/..)"'
+CPU_CXXFLAGS := -std=c++17 -O3 -Wall -Wextra \
+                -DMETAL_SRC_DIR='"$(CURDIR)"' \
+                -DGPUCC_REPO_DIR='"$(abspath $(CURDIR)/..)"'
 FRAMEWORKS := -framework Metal -framework Foundation
 
 P1_OBJS := build/metal_primitives.o \
@@ -18,6 +21,7 @@ P2B_OBJS := build/metal_primitives.o \
             build/host_vfs_metal.o \
             build/gpu_pp_pass0_metal.o \
             build/gpu_pp_exec_metal.o \
+            build/cpu_pp_pass1_metal.o \
             build/gpu_lexer_metal.o \
             build/gpu_struct_index_metal.o \
             build/gpu_frontend_metal.o \
@@ -31,6 +35,7 @@ P2B_BASE_OBJS := build/metal_primitives.o \
                  build/host_vfs_metal.o \
                  build/gpu_pp_pass0_metal.o \
                  build/gpu_pp_exec_metal.o \
+                 build/cpu_pp_pass1_metal.o \
                  build/gpu_lexer_metal.o \
                  build/gpu_struct_index_metal.o \
                  build/gpu_frontend_metal.o
@@ -38,11 +43,13 @@ P2B_BASE_OBJS := build/metal_primitives.o \
 P3B_OBJS := $(P2B_BASE_OBJS) \
             build/gpu_arm64_macho_metal.o \
             build/gpu_decl_pass_metal.o \
+            build/cpu_decl_pass_metal.o \
             build/test_metal_phase3b.o
 
 P3C_CORE_OBJS := $(P2B_BASE_OBJS) \
                  build/gpu_arm64_macho_metal.o \
                  build/gpu_decl_pass_metal.o \
+                 build/cpu_decl_pass_metal.o \
                  build/gpu_func_codegen_metal.o \
                  build/gpu_compiler_metal.o
 
@@ -60,7 +67,8 @@ HEADERS := common_metal.h metal_primitives.h gpu_lexer_metal.h \
            arm64_types_metal.h gpu_arm64_macho_metal.h \
            decl_types_metal.h gpu_decl_pass_metal.h \
            codegen_types_metal.h gpu_func_codegen_metal.h \
-           gpu_compiler_metal.h host_arm64_asm_metal.h host_elf64_custom_sec_metal.h
+           gpu_compiler_metal.h host_arm64_asm_metal.h host_elf64_custom_sec_metal.h \
+           msl_host_compat.h cpu_pp_pass1_metal.h cpu_decl_pass_metal.h
 SHADERS := metal_common.metal metal_primitives.metal gpu_lexer.metal \
            gpu_struct_index.metal pp_common.metal gpu_pp_pass0.metal \
            pp_exec_common.metal gpu_pp_pass1.metal gpu_pp_pass2.metal \
@@ -77,6 +85,9 @@ build:
 
 build/%.o: %.mm $(HEADERS) $(SHADERS) | build
 	$(CC) $(CXXFLAGS) -c $< -o $@
+
+build/%.o: %.cpp $(HEADERS) $(SHADERS) | build
+	$(CC) $(CPU_CXXFLAGS) -c $< -o $@
 
 build/test_metal_phase1: $(P1_OBJS)
 	$(CC) -ObjC++ -std=c++17 -O3 -Wall -Wextra $(P1_OBJS) $(FRAMEWORKS) -o $@

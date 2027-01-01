@@ -912,6 +912,104 @@ static bool run_test_p2_cache() {
     return pass;
 }
 
+// ============================================================
+// Test 4: CPU UMA Pass 1 vs GPU Pass 1 byte-identical parity
+// ============================================================
+static bool run_test_uma_p1_parity() {
+    printf("\n=== Phase 2B Test 4: CPU UMA Pass 1 vs GPU Pass 1 Parity ===\n");
+    int fails_before = g_fail;
+    char tmpl[] = "/tmp/gpucc_uma_p1_XXXXXX";
+    char* base_c = mkdtemp(tmpl);
+    if (!base_c) { printf("  [FAIL] mkdtemp\n"); g_fail++; return false; }
+    std::string base = real_abs(base_c);
+
+    // Shared headers exercise #pragma once, include guards, recursive
+    // inclusion, #if/#elif/#else, function-like macros and ## token pasting.
+    write_text(base + "/onced.h",
+        "#pragma once\n"
+        "#include <guarded.h>\n"
+        "#define ONCE_BASE 7\n"
+        "#define CAT2(a, b) a ## b\n"
+        "#define MAKE_V(a, b) CAT2(a, b)\n"
+        "#define VAL_1 11\n"
+        "#define VAL_2 22\n"
+        "#define ONCE_TWEAK 3\n"
+        "static inline int once_fn(int x) {\n"
+        "    int r = MAKE_V(VAL_, 1) + MAKE_V(VAL_, 2);\n"
+        "    r += x * ONCE_BASE + ONCE_TWEAK;\n"
+        "    return r;\n"
+        "}\n");
+    write_text(base + "/guarded.h",
+        "#ifndef GUARDED_H\n"
+        "#define GUARDED_H 1\n"
+        "#include <onced.h>\n"
+        "#include <onced.h>\n"
+        "#if ONCE_BASE > 5\n"
+        "#define GUARDED_FLAG 1\n"
+        "#else\n"
+        "#define GUARDED_FLAG 0\n"
+        "#endif\n"
+        "#define GUARDED_MUL(a, b) ((a) * (b))\n"
+        "#endif\n");
+    write_text(base + "/cond_a.h", "#define COND_PICK 1\n");
+    write_text(base + "/cond_b.h", "#define COND_PICK 2\n");
+    std::vector<std::string> tus;
+    for (int i = 0; i < 3; i++) {
+        std::string p = base + "/tu" + std::to_string(i) + ".c";
+        std::string src;
+        src += "#include <guarded.h>\n";
+        src += "#include <guarded.h>\n";
+        src += "#include <onced.h>\n";
+        if (i == 0) src += "#define USE_COND_A 1\n";
+        src += "#if defined(USE_COND_A) && USE_COND_A\n";
+        src += "#include <cond_a.h>\n";
+        src += "#elif 0\n";
+        src += "#include <cond_b.h>\n";
+        src += "#else\n";
+        src += "#include <cond_b.h>\n";
+        src += "#endif\n";
+        src += "#if (GUARDED_FLAG && (VAL_1 == 11) && (1U - 2U > 0U))\n";
+        src += "#define TU_MODE 1\n";
+        src += "#else\n";
+        src += "#define TU_MODE 2\n";
+        src += "#endif\n";
+        src += "#define PRIVATE_TWEAK " + std::to_string(i + 1) + "\n";
+        src += "#define TU_CAT(a, b) a ## b\n";
+        src += "int TU_CAT(tu_, " + std::to_string(i) + ") = ";
+        src += "MAKE_V(VAL_, 2) + COND_PICK + GUARDED_MUL(TU_MODE, PRIVATE_TWEAK) + TU_MODE;\n";
+        src += "int tu" + std::to_string(i) + "_fn(int x) { return once_fn(x) + COND_PICK; }\n";
+        write_text(p, src);
+        tus.push_back(p);
+    }
+
+    unsetenv("GPUCC_GPU_P1");
+    MetalFrontendProfile prof_cpu{};
+    std::string pp_cpu;
+    run_differential_case("uma_p1_cpu", tus, {base}, {}, {}, &prof_cpu, &pp_cpu);
+
+    setenv("GPUCC_GPU_P1", "1", 1);
+    MetalFrontendProfile prof_gpu{};
+    std::string pp_gpu;
+    run_differential_case("uma_p1_gpu", tus, {base}, {}, {}, &prof_gpu, &pp_gpu);
+    unsetenv("GPUCC_GPU_P1");
+
+    printf("  [p1 parity] cpu pp bytes=%zu gpu pp bytes=%zu cpu p1=%.3fms gpu p1=%.3fms\n",
+           pp_cpu.size(), pp_gpu.size(), prof_cpu.pp_pass1_ms, prof_gpu.pp_pass1_ms);
+    check_cond(!pp_cpu.empty() && pp_cpu.size() == pp_gpu.size(),
+               "uma p1 parity: preprocessed sizes match");
+    check_cond(pp_cpu == pp_gpu,
+               "uma p1 parity: CPU UMA output byte-identical to GPU Pass 1");
+    check_cond(prof_cpu.total_chunks == prof_gpu.total_chunks &&
+               prof_cpu.total_pp_bytes == prof_gpu.total_pp_bytes &&
+               prof_cpu.total_tokens == prof_gpu.total_tokens,
+               "uma p1 parity: chunk/byte/token counts match");
+
+    rm_rf(base);
+    bool pass = (g_fail == fails_before);
+    printf("Test 4: %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 int main(int argc, char** argv) {
     bool bench = (argc > 1 && strcmp(argv[1], "--bench") == 0);
     if (bench) {
@@ -925,6 +1023,7 @@ int main(int argc, char** argv) {
     run_test_torture();
     run_test_regressions();
     run_test_p2_cache();
+    run_test_uma_p1_parity();
     run_test_real_files();
     printf("\n============================================================\n");
     if (g_fail == 0) {

@@ -1,4 +1,5 @@
 #include "gpu_decl_pass_metal.h"
+#include "cpu_decl_pass_metal.h"
 
 #include <chrono>
 #include <cstring>
@@ -11,7 +12,7 @@
 // Pipeline cache
 // ============================================================
 struct GpuDeclCacheMetal {
-    bool initialized = false;
+    bool gpu_initialized = false;
     id<MTLComputePipelineState> p_decl = nil;
     id<MTLComputePipelineState> p_classify = nil;
 
@@ -20,14 +21,16 @@ struct GpuDeclCacheMetal {
     MetalBuffer next_tu_buf;
     MetalBuffer tu_order_buf;
 
-    void init() {
-        if (initialized) return;
+    // Lazy GPU Decl pipeline init: default CPU UMA mode never compiles or
+    // loads gpu_decl_pass.metal on the GPU.
+    void init_gpu() {
+        if (gpu_initialized) return;
         id<MTLDevice> dev = metal_device();
         id<MTLLibrary> lib = metal_load_library(dev, "gpu_decl_pass.metal");
         p_decl = metal_make_pipeline(dev, lib, "k_decl_pass_metal");
         p_classify = metal_make_pipeline(dev, lib, "k_classify_types_metal");
         [lib release];
-        initialized = true;
+        gpu_initialized = true;
     }
 };
 
@@ -37,7 +40,6 @@ static std::once_flag g_decl_cache_once;
 static GpuDeclCacheMetal& decl_cache() {
     std::call_once(g_decl_cache_once, [] {
         g_decl_cache = new GpuDeclCacheMetal();
-        g_decl_cache->init();
     });
     return *g_decl_cache;
 }
@@ -162,6 +164,7 @@ bool run_gpu_decl_pass_metal(
         return false;
     }
 
+    const bool use_gpu_decl = (getenv("GPUCC_GPU_DECL") != nullptr);
     std::lock_guard<std::mutex> lk(metal_global_mutex());
     @autoreleasepool {
         GpuDeclCacheMetal& C = decl_cache();
@@ -182,9 +185,9 @@ bool run_gpu_decl_pass_metal(
         out.agg_classes.ensure(dev, (size_t)type_total * sizeof(Arm64AggClass));
         out.sym_hash.ensure(dev, (size_t)hash_total * sizeof(int32_t));
         out.tag_hash.ensure(dev, (size_t)hash_total * sizeof(int32_t));
-        C.scratch.ensure(dev, (size_t)DECL_MAX_WORKERS * (size_t)DECL_TU_SCRATCH_BYTES);
-        C.next_tu_buf.ensure(dev, 16u);
-        C.tu_order_buf.ensure(dev, (size_t)num_tus * sizeof(uint32_t));
+        memset(out.rodata.raw(), 0, (size_t)rodata_total);
+        memset(out.data.raw(), 0, (size_t)data_total);
+        memset(out.agg_classes.raw(), 0, (size_t)type_total * sizeof(Arm64AggClass));
 
         // O(N) 32-bucket counting pass: descending by tok_count (heaviest TUs first).
         std::vector<uint32_t> tu_order(num_tus);
@@ -204,65 +207,96 @@ bool run_gpu_decl_pass_metal(
                 for (uint32_t t : buckets[b]) tu_order[pos++] = t;
             }
         }
-        memcpy(C.tu_order_buf.raw(), tu_order.data(), (size_t)num_tus * sizeof(uint32_t));
-        memset(C.next_tu_buf.raw(), 0, 16u);
 
-        memset(out.sym_hash.raw(), 0xFF, (size_t)hash_total * sizeof(int32_t));
-        memset(out.tag_hash.raw(), 0xFF, (size_t)hash_total * sizeof(int32_t));
-        memset(out.rodata.raw(), 0, (size_t)rodata_total);
-        memset(out.data.raw(), 0, (size_t)data_total);
-        memset(out.agg_classes.raw(), 0, (size_t)type_total * sizeof(Arm64AggClass));
+        if (use_gpu_decl) {
+            C.init_gpu();
+            C.scratch.ensure(dev, (size_t)DECL_MAX_WORKERS * (size_t)DECL_TU_SCRATCH_BYTES);
+            C.next_tu_buf.ensure(dev, 16u);
+            C.tu_order_buf.ensure(dev, (size_t)num_tus * sizeof(uint32_t));
+            memcpy(C.tu_order_buf.raw(), tu_order.data(), (size_t)num_tus * sizeof(uint32_t));
+            memset(C.next_tu_buf.raw(), 0, 16u);
 
-        id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
-        {
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:C.p_decl];
-            [enc setBuffer:ts.kind_buf.buf offset:0 atIndex:0];
-            [enc setBuffer:ts.off_buf.buf offset:0 atIndex:1];
-            [enc setBuffer:ts.len_buf.buf offset:0 atIndex:2];
-            [enc setBuffer:ts.val_buf.buf offset:0 atIndex:3];
-            [enc setBuffer:ts.flags_buf.buf offset:0 atIndex:4];
-            [enc setBuffer:ts.match_buf.buf offset:0 atIndex:5];
-            [enc setBuffer:ts.src_buf offset:0 atIndex:6];
-            [enc setBuffer:d_tus offset:0 atIndex:7];
-            [enc setBuffer:out.tu_slices.buf offset:0 atIndex:8];
-            [enc setBuffer:out.types.buf offset:0 atIndex:9];
-            [enc setBuffer:out.fields.buf offset:0 atIndex:10];
-            [enc setBuffer:out.params.buf offset:0 atIndex:11];
-            [enc setBuffer:out.syms.buf offset:0 atIndex:12];
-            [enc setBuffer:out.synth_names.buf offset:0 atIndex:13];
-            [enc setBuffer:out.rodata.buf offset:0 atIndex:14];
-            [enc setBuffer:out.data.buf offset:0 atIndex:15];
-            [enc setBuffer:out.data_relocs.buf offset:0 atIndex:16];
-            [enc setBuffer:out.func_jobs.buf offset:0 atIndex:17];
-            [enc setBuffer:out.sym_hash.buf offset:0 atIndex:18];
-            [enc setBuffer:out.tag_hash.buf offset:0 atIndex:19];
-            [enc setBuffer:C.scratch.buf offset:0 atIndex:20];
-            [enc setBytes:&num_tus length:sizeof(uint32_t) atIndex:21];
-            [enc setBuffer:out.agg_classes.buf offset:0 atIndex:22];
-            [enc setBuffer:C.tu_order_buf.buf offset:0 atIndex:23];
-            [enc setBuffer:C.next_tu_buf.buf offset:0 atIndex:24];
-            uint32_t num_workers = std::min<uint32_t>(num_tus, DECL_MAX_WORKERS);
-            [enc setBytes:&num_workers length:sizeof(uint32_t) atIndex:25];
-            uint32_t tpg = (num_workers <= 256u) ? 1u : 32u;
-            [enc dispatchThreadgroups:MTLSizeMake(decl_ceil_div(num_workers, tpg), 1, 1)
-                  threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
-            [enc endEncoding];
+            memset(out.sym_hash.raw(), 0xFF, (size_t)hash_total * sizeof(int32_t));
+            memset(out.tag_hash.raw(), 0xFF, (size_t)hash_total * sizeof(int32_t));
+
+            id<MTLCommandBuffer> cb = [metal_queue() commandBuffer];
+            {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:C.p_decl];
+                [enc setBuffer:ts.kind_buf.buf offset:0 atIndex:0];
+                [enc setBuffer:ts.off_buf.buf offset:0 atIndex:1];
+                [enc setBuffer:ts.len_buf.buf offset:0 atIndex:2];
+                [enc setBuffer:ts.val_buf.buf offset:0 atIndex:3];
+                [enc setBuffer:ts.flags_buf.buf offset:0 atIndex:4];
+                [enc setBuffer:ts.match_buf.buf offset:0 atIndex:5];
+                [enc setBuffer:ts.src_buf offset:0 atIndex:6];
+                [enc setBuffer:d_tus offset:0 atIndex:7];
+                [enc setBuffer:out.tu_slices.buf offset:0 atIndex:8];
+                [enc setBuffer:out.types.buf offset:0 atIndex:9];
+                [enc setBuffer:out.fields.buf offset:0 atIndex:10];
+                [enc setBuffer:out.params.buf offset:0 atIndex:11];
+                [enc setBuffer:out.syms.buf offset:0 atIndex:12];
+                [enc setBuffer:out.synth_names.buf offset:0 atIndex:13];
+                [enc setBuffer:out.rodata.buf offset:0 atIndex:14];
+                [enc setBuffer:out.data.buf offset:0 atIndex:15];
+                [enc setBuffer:out.data_relocs.buf offset:0 atIndex:16];
+                [enc setBuffer:out.func_jobs.buf offset:0 atIndex:17];
+                [enc setBuffer:out.sym_hash.buf offset:0 atIndex:18];
+                [enc setBuffer:out.tag_hash.buf offset:0 atIndex:19];
+                [enc setBuffer:C.scratch.buf offset:0 atIndex:20];
+                [enc setBytes:&num_tus length:sizeof(uint32_t) atIndex:21];
+                [enc setBuffer:out.agg_classes.buf offset:0 atIndex:22];
+                [enc setBuffer:C.tu_order_buf.buf offset:0 atIndex:23];
+                [enc setBuffer:C.next_tu_buf.buf offset:0 atIndex:24];
+                uint32_t num_workers = std::min<uint32_t>(num_tus, DECL_MAX_WORKERS);
+                [enc setBytes:&num_workers length:sizeof(uint32_t) atIndex:25];
+                uint32_t tpg = (num_workers <= 256u) ? 1u : 32u;
+                [enc dispatchThreadgroups:MTLSizeMake(decl_ceil_div(num_workers, tpg), 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                [enc endEncoding];
+            }
+            {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:C.p_classify];
+                [enc setBuffer:out.tu_slices.buf offset:0 atIndex:0];
+                [enc setBuffer:out.types.buf offset:0 atIndex:1];
+                [enc setBuffer:out.fields.buf offset:0 atIndex:2];
+                [enc setBuffer:out.agg_classes.buf offset:0 atIndex:3];
+                uint32_t tx = 64u;
+                [enc dispatchThreadgroups:MTLSizeMake(decl_ceil_div(max_tcap, tx), num_tus, 1)
+                      threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+                [enc endEncoding];
+            }
+            double gpu_ms = metal_commit_wait(cb);
+            if (out_gpu_ms) *out_gpu_ms = gpu_ms;
+        } else {
+            // Default CPU UMA path: parallel Decl + inline cache-hot aggregate
+            // classification (per-TU sym_hash/tag_hash init inside workers).
+            cpu_run_decl_pass_metal(
+                ts.kind_buf.ptr<uint8_t>(),
+                ts.off_buf.ptr<uint32_t>(),
+                ts.len_buf.ptr<uint32_t>(),
+                ts.val_buf.ptr<uint64_t>(),
+                ts.flags_buf.ptr<uint16_t>(),
+                ts.match_buf.ptr<uint32_t>(),
+                (const uint8_t*)[ts.src_buf contents],
+                h_tus, num_tus,
+                out.tu_slices.ptr<DeclTuSlice>(),
+                out.types.ptr<TypeRec>(),
+                out.fields.ptr<FieldRec>(),
+                out.params.ptr<FuncParamRec>(),
+                out.syms.ptr<SymRec>(),
+                out.synth_names.ptr<uint8_t>(),
+                out.rodata.ptr<uint8_t>(),
+                out.data.ptr<uint8_t>(),
+                out.data_relocs.ptr<DeclDataReloc>(),
+                out.func_jobs.ptr<FuncJob>(),
+                out.sym_hash.ptr<int32_t>(),
+                out.tag_hash.ptr<int32_t>(),
+                out.agg_classes.ptr<Arm64AggClass>(),
+                tu_order.data());
+            if (out_gpu_ms) *out_gpu_ms = 0.0;
         }
-        {
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:C.p_classify];
-            [enc setBuffer:out.tu_slices.buf offset:0 atIndex:0];
-            [enc setBuffer:out.types.buf offset:0 atIndex:1];
-            [enc setBuffer:out.fields.buf offset:0 atIndex:2];
-            [enc setBuffer:out.agg_classes.buf offset:0 atIndex:3];
-            uint32_t tx = 64u;
-            [enc dispatchThreadgroups:MTLSizeMake(decl_ceil_div(max_tcap, tx), num_tus, 1)
-                  threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
-            [enc endEncoding];
-        }
-        double gpu_ms = metal_commit_wait(cb);
-        if (out_gpu_ms) *out_gpu_ms = gpu_ms;
     }
 
     DeclTuSlice* hs = out.tu_slices.ptr<DeclTuSlice>();

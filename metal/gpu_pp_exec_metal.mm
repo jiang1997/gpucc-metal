@@ -1,11 +1,14 @@
 #include "gpu_pp_exec_metal.h"
 #include "gpu_lexer_metal.h"
+#include "cpu_pp_pass1_metal.h"
 #include "metal_primitives.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -152,6 +155,7 @@ static uint32_t next_pow2_clamped(uint32_t v, uint32_t lo, uint32_t hi) {
 // ============================================================
 struct GpuPpExecCacheMetal {
     bool initialized = false;
+    bool p1_initialized = false;
     id<MTLComputePipelineState> p_p1_skeleton = nil;
     id<MTLComputePipelineState> p_p1_compact = nil;
     id<MTLComputePipelineState> p_p2_expand = nil;
@@ -173,13 +177,21 @@ struct GpuPpExecCacheMetal {
     uint32_t hint_p2_scale = 1u;
     uint64_t stage_hint = 0u;
 
-    void init() {
-        if (initialized) return;
+    // Lazy GPU Pass 1 pipeline init: default CPU UMA mode never compiles or
+    // loads gpu_pp_pass1.metal on the GPU.
+    void init_p1_gpu() {
+        if (p1_initialized) return;
         id<MTLDevice> dev = metal_device();
         id<MTLLibrary> lib1 = metal_load_library(dev, "gpu_pp_pass1.metal");
         p_p1_skeleton = metal_make_pipeline(dev, lib1, "k_pp_pass1_skeleton");
         p_p1_compact  = metal_make_pipeline(dev, lib1, "k_pp_compact_chunks");
         [lib1 release];
+        p1_initialized = true;
+    }
+
+    void init() {
+        if (initialized) return;
+        id<MTLDevice> dev = metal_device();
         id<MTLLibrary> lib2 = metal_load_library(dev, "gpu_pp_pass2.metal");
         p_p2_expand     = metal_make_pipeline(dev, lib2, "k_pp_expand_chunks");
         p_p2_gather     = metal_make_pipeline(dev, lib2, "k_pp_gather_chunks");
@@ -235,6 +247,8 @@ static void run_gpu_preprocessor_impl(
         MetalPrimitives& mp = metal_prim();
         id<MTLDevice> dev = metal_device();
         MetalVfsParams vp = vfs.params();
+        const bool use_gpu_p1 = (getenv("GPUCC_GPU_P1") != nullptr);
+        if (use_gpu_p1) C.init_p1_gpu();
 
         if (num_tus == 0u) {
             ts.src_size = 0u;
@@ -270,8 +284,10 @@ static void run_gpu_preprocessor_impl(
         for (int attempt = 0; attempt < 24; attempt++) {
             p1_attempts = attempt + 1;
             PpScratchLayout L1 = build_layout(scale_caps(PP1_BASE_CAPS, p1_scale), false);
-            size_t scratch_bytes = checked_mul_sz((size_t)num_tus, (size_t)L1.stride, "pass1 scratch");
-            C.p1_scratch.ensure(dev, scratch_bytes);
+            if (use_gpu_p1) {
+                size_t scratch_bytes = checked_mul_sz((size_t)num_tus, (size_t)L1.stride, "pass1 scratch");
+                C.p1_scratch.ensure(dev, scratch_bytes);
+            }
             C.tu_vers.ensure(dev, checked_mul_sz(checked_mul_sz((size_t)num_tus, (size_t)max_vers, "p1 vers"), sizeof(PpMacroVer), "p1 vers bytes"));
             C.tu_htab.ensure(dev, checked_mul_sz((size_t)num_tus * (size_t)PP1_HTAB_CAP, sizeof(uint16_t), "p1 htab"));
             C.tu_bloom.ensure(dev, checked_mul_sz((size_t)num_tus * (size_t)PP1_BLOOM_WORDS, sizeof(uint32_t), "p1 bloom"));
@@ -290,39 +306,59 @@ static void run_gpu_preprocessor_impl(
             pp.num_predef_defs = pass0.num_predef_defs;
             pp.stage_cap = 0u;
 
-            id<MTLCommandBuffer> cb1 = [metal_queue() commandBuffer];
-            {
-                id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
-                [enc setComputePipelineState:C.p_p1_skeleton];
-                [enc setBuffer:vfs.slab.buf offset:0 atIndex:0];
-                [enc setBytes:&vp length:sizeof(vp) atIndex:1];
-                [enc setBuffer:pass0.dirs.buf offset:0 atIndex:2];
-                [enc setBuffer:pass0.file_idx.buf offset:0 atIndex:3];
-                [enc setBuffer:pass0.vmd_defs.buf offset:0 atIndex:4];
-                [enc setBuffer:pass0.vmd_params.buf offset:0 atIndex:5];
-                [enc setBuffer:pass0.vmd_text.buf offset:0 atIndex:6];
-                [enc setBuffer:pass0.predef_defs.buf offset:0 atIndex:7];
-                [enc setBuffer:pass0.vnl_pre.buf offset:0 atIndex:8];
-                [enc setBuffer:pass0.file_base_nl.buf offset:0 atIndex:9];
-                [enc setBuffer:C.tu_vers.buf offset:0 atIndex:10];
-                [enc setBuffer:C.tu_htab.buf offset:0 atIndex:11];
-                [enc setBuffer:C.tu_bloom.buf offset:0 atIndex:12];
-                [enc setBuffer:C.tu_state.buf offset:0 atIndex:13];
-                [enc setBuffer:C.raw_chunks.buf offset:0 atIndex:14];
-                [enc setBuffer:C.visited.buf offset:0 atIndex:15];
-                [enc setBuffer:C.p1_scratch.buf offset:0 atIndex:16];
-                [enc setBytes:&L1 length:sizeof(L1) atIndex:17];
-                [enc setBuffer:d_tus offset:0 atIndex:18];
-                [enc setBytes:&pp length:sizeof(pp) atIndex:19];
-                [enc setBuffer:C.tu_nchunks.buf offset:0 atIndex:20];
-                // One TU per threadgroup on small batches spreads every TU across
-                // all Apple M4 GPU cores with zero inter-TU SIMD divergence.
-                uint32_t tpg = (num_tus <= 256u) ? 1u : 32u;
-                [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(num_tus, tpg), 1, 1)
-                      threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
-                [enc endEncoding];
+            if (use_gpu_p1) {
+                id<MTLCommandBuffer> cb1 = [metal_queue() commandBuffer];
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
+                    [enc setComputePipelineState:C.p_p1_skeleton];
+                    [enc setBuffer:vfs.slab.buf offset:0 atIndex:0];
+                    [enc setBytes:&vp length:sizeof(vp) atIndex:1];
+                    [enc setBuffer:pass0.dirs.buf offset:0 atIndex:2];
+                    [enc setBuffer:pass0.file_idx.buf offset:0 atIndex:3];
+                    [enc setBuffer:pass0.vmd_defs.buf offset:0 atIndex:4];
+                    [enc setBuffer:pass0.vmd_params.buf offset:0 atIndex:5];
+                    [enc setBuffer:pass0.vmd_text.buf offset:0 atIndex:6];
+                    [enc setBuffer:pass0.predef_defs.buf offset:0 atIndex:7];
+                    [enc setBuffer:pass0.vnl_pre.buf offset:0 atIndex:8];
+                    [enc setBuffer:pass0.file_base_nl.buf offset:0 atIndex:9];
+                    [enc setBuffer:C.tu_vers.buf offset:0 atIndex:10];
+                    [enc setBuffer:C.tu_htab.buf offset:0 atIndex:11];
+                    [enc setBuffer:C.tu_bloom.buf offset:0 atIndex:12];
+                    [enc setBuffer:C.tu_state.buf offset:0 atIndex:13];
+                    [enc setBuffer:C.raw_chunks.buf offset:0 atIndex:14];
+                    [enc setBuffer:C.visited.buf offset:0 atIndex:15];
+                    [enc setBuffer:C.p1_scratch.buf offset:0 atIndex:16];
+                    [enc setBytes:&L1 length:sizeof(L1) atIndex:17];
+                    [enc setBuffer:d_tus offset:0 atIndex:18];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:19];
+                    [enc setBuffer:C.tu_nchunks.buf offset:0 atIndex:20];
+                    // One TU per threadgroup on small batches spreads every TU across
+                    // all Apple M4 GPU cores with zero inter-TU SIMD divergence.
+                    uint32_t tpg = (num_tus <= 256u) ? 1u : 32u;
+                    [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(num_tus, tpg), 1, 1)
+                          threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                    [enc endEncoding];
+                }
+                p1_gpu += metal_commit_wait(cb1);
+            } else {
+                // Default CPU UMA path: run the exact same Pass 1 skeleton source
+                // compiled as native ARM64 C++17 across host threads.
+                auto t_cpu0 = std::chrono::high_resolution_clock::now();
+                cpu_run_pp_pass1_skeleton_metal(
+                    (const uint8_t*)[vfs.slab.buf contents], vp,
+                    pass0.dirs.ptr<VfsDirEntry>(), pass0.file_idx.ptr<VfsFileIndex>(),
+                    pass0.vmd_defs.ptr<VfsMacroDef>(), pass0.vmd_params.ptr<VfsMacroParam>(),
+                    pass0.vmd_text.ptr<uint8_t>(),
+                    pass0.predef_defs.ptr<uint32_t>(), pass0.vnl_pre.ptr<uint32_t>(),
+                    pass0.file_base_nl.ptr<uint32_t>(),
+                    C.tu_vers.ptr<PpMacroVer>(), C.tu_htab.ptr<uint16_t>(),
+                    C.tu_bloom.ptr<uint32_t>(), C.tu_state.ptr<TuPpState>(),
+                    C.raw_chunks.ptr<PpChunk>(), C.visited.ptr<uint32_t>(),
+                    L1, (const TuDesc*)[d_tus contents], pp,
+                    C.tu_nchunks.ptr<uint32_t>());
+                auto t_cpu1 = std::chrono::high_resolution_clock::now();
+                p1_gpu += std::chrono::duration<double, std::milli>(t_cpu1 - t_cpu0).count();
             }
-            p1_gpu += metal_commit_wait(cb1);
 
             // Inspect overflow flags across all TUs.
             const TuPpState* states = C.tu_state.ptr<TuPpState>();
@@ -376,38 +412,97 @@ static void run_gpu_preprocessor_impl(
             }
         }
         if (getenv("GPUCC_PP_TRACE")) {
-            fprintf(stderr, "  [p1] attempts=%d max_vers=%u max_chunks=%u p1_scale=%u\n",
-                    p1_attempts, max_vers, max_chunks, p1_scale);
+            if (use_gpu_p1) {
+                fprintf(stderr, "  [p1] mode=GPU attempts=%d max_vers=%u max_chunks=%u p1_scale=%u\n",
+                        p1_attempts, max_vers, max_chunks, p1_scale);
+            } else {
+                fprintf(stderr, "  [p1] mode=CPU(%u) attempts=%d max_vers=%u max_chunks=%u p1_scale=%u\n",
+                        cpu_pp_pass1_thread_count(num_tus),
+                        p1_attempts, max_vers, max_chunks, p1_scale);
+            }
         }
 
         // Scan per-TU chunk counts and compact raw chunks into contiguous d_chunks.
         C.tu_nchunks.ptr<uint32_t>()[num_tus] = 0u;
         C.chunks.ensure(dev, checked_mul_sz((size_t)total_chunks, sizeof(PpChunk), "flat chunks"));
 
-        id<MTLCommandBuffer> cb2 = [metal_queue() commandBuffer];
-        mp.enc_exclusive_sum_u32(cb2, C.tu_nchunks.buf, C.tu_chunk_off.buf, num_tus + 1u);
-        if (total_chunks > 0u) {
-            id<MTLComputeCommandEncoder> enc = [cb2 computeCommandEncoder];
-            [enc setComputePipelineState:C.p_p1_compact];
-            [enc setBuffer:C.raw_chunks.buf offset:0 atIndex:0];
-            [enc setBuffer:C.tu_chunk_off.buf offset:0 atIndex:1];
-            [enc setBuffer:C.chunks.buf offset:0 atIndex:2];
-            [enc setBytes:&max_chunks length:sizeof(max_chunks) atIndex:3];
-            [enc setBytes:&num_tus length:sizeof(num_tus) atIndex:4];
-            [enc setBytes:&total_chunks length:sizeof(total_chunks) atIndex:5];
-            uint32_t tpg = 64u;
-            [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(total_chunks, tpg), 1, 1)
-                  threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
-            [enc endEncoding];
+        if (use_gpu_p1) {
+            id<MTLCommandBuffer> cb2 = [metal_queue() commandBuffer];
+            mp.enc_exclusive_sum_u32(cb2, C.tu_nchunks.buf, C.tu_chunk_off.buf, num_tus + 1u);
+            if (total_chunks > 0u) {
+                id<MTLComputeCommandEncoder> enc = [cb2 computeCommandEncoder];
+                [enc setComputePipelineState:C.p_p1_compact];
+                [enc setBuffer:C.raw_chunks.buf offset:0 atIndex:0];
+                [enc setBuffer:C.tu_chunk_off.buf offset:0 atIndex:1];
+                [enc setBuffer:C.chunks.buf offset:0 atIndex:2];
+                [enc setBytes:&max_chunks length:sizeof(max_chunks) atIndex:3];
+                [enc setBytes:&num_tus length:sizeof(num_tus) atIndex:4];
+                [enc setBytes:&total_chunks length:sizeof(total_chunks) atIndex:5];
+                uint32_t tpg = 64u;
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(total_chunks, tpg), 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+                [enc endEncoding];
+            }
+            p1_gpu += metal_commit_wait(cb2);
+        } else {
+            // CPU UMA path: exclusive prefix sum + raw->chunks compaction directly
+            // on shared-memory buffers (zero GPU dispatch).
+            auto t_comp0 = std::chrono::high_resolution_clock::now();
+            uint32_t* off_host = C.tu_chunk_off.ptr<uint32_t>();
+            const uint32_t* nch_host = C.tu_nchunks.ptr<uint32_t>();
+            uint32_t acc = 0u;
+            for (uint32_t t = 0u; t < num_tus; t++) {
+                off_host[t] = acc;
+                acc += nch_host[t];
+            }
+            off_host[num_tus] = acc;
+            if (acc != total_chunks) {
+                fprintf(stderr, "[Metal] pp: cpu chunk offset scan mismatch (%u vs %u)\n",
+                        acc, total_chunks);
+                exit(1);
+            }
+            if (total_chunks > 0u) {
+                const PpChunk* raw = C.raw_chunks.ptr<PpChunk>();
+                PpChunk* dst = C.chunks.ptr<PpChunk>();
+                auto copy_tu = [&](uint32_t t) {
+                    uint32_t n = nch_host[t];
+                    if (n == 0u) return;
+                    memcpy(dst + off_host[t],
+                           raw + (size_t)t * (size_t)max_chunks,
+                           (size_t)n * sizeof(PpChunk));
+                };
+                if (total_chunks > 16384u) {
+                    uint32_t nt = cpu_pp_pass1_thread_count(num_tus);
+                    if (nt <= 1u) {
+                        for (uint32_t t = 0u; t < num_tus; t++) copy_tu(t);
+                    } else {
+                        std::atomic<uint32_t> next_t{0u};
+                        auto compact_worker = [&]() {
+                            for (;;) {
+                                uint32_t t = next_t.fetch_add(1u, std::memory_order_relaxed);
+                                if (t >= num_tus) break;
+                                copy_tu(t);
+                            }
+                        };
+                        std::vector<std::thread> threads;
+                        threads.reserve(nt);
+                        for (uint32_t i = 0u; i < nt; i++) threads.emplace_back(compact_worker);
+                        for (auto& th : threads) th.join();
+                    }
+                } else {
+                    for (uint32_t t = 0u; t < num_tus; t++) copy_tu(t);
+                }
+            }
+            auto t_comp1 = std::chrono::high_resolution_clock::now();
+            p1_gpu += std::chrono::duration<double, std::milli>(t_comp1 - t_comp0).count();
         }
-        p1_gpu += metal_commit_wait(cb2);
         out_p1_ms = p1_gpu;
 
-        // Verify GPU exclusive scan total matches host sum.
+        // Verify exclusive scan total matches host sum.
         {
-            uint32_t gpu_total = C.tu_chunk_off.ptr<uint32_t>()[num_tus];
-            if (gpu_total != total_chunks) {
-                fprintf(stderr, "[Metal] pp: chunk offset scan mismatch (%u vs %u)\n", gpu_total, total_chunks);
+            uint32_t scan_total = C.tu_chunk_off.ptr<uint32_t>()[num_tus];
+            if (scan_total != total_chunks) {
+                fprintf(stderr, "[Metal] pp: chunk offset scan mismatch (%u vs %u)\n", scan_total, total_chunks);
                 exit(1);
             }
         }

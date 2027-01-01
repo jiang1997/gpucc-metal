@@ -1,8 +1,10 @@
 #ifndef METAL_COMMON_METAL
 #define METAL_COMMON_METAL
 
+#ifdef __METAL_VERSION__
 #include <metal_stdlib>
 using namespace metal;
+#endif
 
 // ============================================================
 // Shared enums / constants matching src/common.cuh

@@ -1,9 +1,13 @@
+#ifdef __METAL_VERSION__
 #include <metal_stdlib>
+#endif
 #include "metal_common.metal"
 #include "pp_common.metal"
 #include "pp_exec_common.metal"
 
+#ifdef __METAL_VERSION__
 using namespace metal;
+#endif
 
 // ============================================================
 // Pass 1: per-TU directive skeleton + iterative #if evaluator
@@ -430,38 +434,36 @@ struct PpIncFrame {
     uchar check_vis;
 };
 
-kernel void k_pp_pass1_skeleton(
-    device const uchar* vfs_slab [[buffer(0)]],
-    constant MetalVfsParams& vp [[buffer(1)]],
-    device const VfsDirEntry* dirs [[buffer(2)]],
-    device const VfsFileIndex* file_idx [[buffer(3)]],
-    device const VfsMacroDef* vmd_defs [[buffer(4)]],
-    device const VfsMacroParam* vmd_params [[buffer(5)]],
-    device const uchar* vmd_text [[buffer(6)]],
-    device const uint* predef_defs [[buffer(7)]],
-    device const uint* vnl_pre [[buffer(8)]],
-    device const uint* file_base_nl [[buffer(9)]],
-    device PpMacroVer* d_tu_vers [[buffer(10)]],
-    device ushort* d_tu_htab [[buffer(11)]],
-    device uint* d_tu_bloom [[buffer(12)]],
-    device TuPpState* d_tu_state [[buffer(13)]],
-    device PpChunk* d_raw_chunks [[buffer(14)]],
-    device uint* d_visited [[buffer(15)]],
-    device uchar* d_scratch [[buffer(16)]],
-    constant PpScratchLayout& layout [[buffer(17)]],
-    device const TuDesc* d_tus [[buffer(18)]],
-    constant PpPassParams& pp [[buffer(19)]],
-    device uint* d_tu_nchunks [[buffer(20)]],
-    uint gid [[thread_position_in_grid]])
+// Per-TU driver body, shared between the GPU kernel and the native CPU
+// multi-threaded UMA runner (single source of truth).
+// tu_scratch points directly at this TU's scratch slice (layout.stride bytes).
+inline void pp_pass1_skeleton_tu(
+    device const uchar* vfs_slab,
+    constant MetalVfsParams& vp,
+    device const VfsDirEntry* dirs,
+    device const VfsFileIndex* file_idx,
+    device const VfsMacroDef* vmd_defs,
+    device const VfsMacroParam* vmd_params,
+    device const uchar* vmd_text,
+    device const uint* predef_defs,
+    device const uint* vnl_pre,
+    device const uint* file_base_nl,
+    device PpMacroVer* d_tu_vers,
+    device ushort* d_tu_htab,
+    device uint* d_tu_bloom,
+    device TuPpState* d_tu_state,
+    device PpChunk* d_raw_chunks,
+    device uint* d_visited,
+    device uchar* tu_scratch,
+    constant PpScratchLayout& layout,
+    device const TuDesc* d_tus,
+    constant PpPassParams& pp,
+    device uint* d_tu_nchunks,
+    uint tu)
 {
-    uint tu = gid;
-    if (tu >= pp.num_tus) return;
-
+    (void)vmd_params;
     device const uchar* data = vfs_slab;
     device const VfsFileEntry* files = (device const VfsFileEntry*)(vfs_slab + vp.off_files);
-
-    // Per-TU scratch base (single unified-memory slab slice)
-    device uchar* tu_scratch = d_scratch + (ulong)tu * (ulong)layout.stride;
 
     // Per-TU macro table
     Pp1Tbl tb;
@@ -744,6 +746,43 @@ kernel void k_pp_pass1_skeleton(
     d_tu_nchunks[tu] = ctx.num_chunks;
 }
 
+#ifdef __METAL_VERSION__
+// ============================================================
+// GPU Main Pass 1 Skeleton Kernel (1 thread per TU)
+// ============================================================
+kernel void k_pp_pass1_skeleton(
+    device const uchar* vfs_slab [[buffer(0)]],
+    constant MetalVfsParams& vp [[buffer(1)]],
+    device const VfsDirEntry* dirs [[buffer(2)]],
+    device const VfsFileIndex* file_idx [[buffer(3)]],
+    device const VfsMacroDef* vmd_defs [[buffer(4)]],
+    device const VfsMacroParam* vmd_params [[buffer(5)]],
+    device const uchar* vmd_text [[buffer(6)]],
+    device const uint* predef_defs [[buffer(7)]],
+    device const uint* vnl_pre [[buffer(8)]],
+    device const uint* file_base_nl [[buffer(9)]],
+    device PpMacroVer* d_tu_vers [[buffer(10)]],
+    device ushort* d_tu_htab [[buffer(11)]],
+    device uint* d_tu_bloom [[buffer(12)]],
+    device TuPpState* d_tu_state [[buffer(13)]],
+    device PpChunk* d_raw_chunks [[buffer(14)]],
+    device uint* d_visited [[buffer(15)]],
+    device uchar* d_scratch [[buffer(16)]],
+    constant PpScratchLayout& layout [[buffer(17)]],
+    device const TuDesc* d_tus [[buffer(18)]],
+    constant PpPassParams& pp [[buffer(19)]],
+    device uint* d_tu_nchunks [[buffer(20)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= pp.num_tus) return;
+    pp_pass1_skeleton_tu(
+        vfs_slab, vp, dirs, file_idx, vmd_defs, vmd_params, vmd_text,
+        predef_defs, vnl_pre, file_base_nl, d_tu_vers, d_tu_htab, d_tu_bloom,
+        d_tu_state, d_raw_chunks, d_visited,
+        d_scratch + (ulong)gid * (ulong)layout.stride, layout,
+        d_tus, pp, d_tu_nchunks, gid);
+}
+
 // ============================================================
 // Compaction: pack per-TU raw chunk slices into contiguous d_chunks
 // ============================================================
@@ -767,3 +806,4 @@ kernel void k_pp_compact_chunks(
     uint local = gid - d_tu_chunk_off[tu];
     d_chunks[gid] = d_raw_chunks[(ulong)tu * (ulong)max_chunks_per_tu + (ulong)local];
 }
+#endif // __METAL_VERSION__

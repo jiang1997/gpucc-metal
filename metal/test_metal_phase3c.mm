@@ -2515,6 +2515,93 @@ void kernel_main(void) {
     }
 }
 
+// ============================================================
+// Test 18: CPU UMA (Pass 1 + Decl) vs GPU Pass 1 + GPU Decl parity
+// ============================================================
+static void run_test18_uma_parity() {
+    printf("\n=== Test 18: CPU UMA Pass 1 + Decl vs GPU Pass 1 + Decl parity ===\n");
+    int fails_before = g_fail;
+    std::string wd = make_work_dir();
+    std::string src = std::string(GPUCC_REPO_DIR) + "/tests/c99_torture.c";
+
+    auto compile_obj = [&](const char* tag, std::vector<uint8_t>& out_bytes,
+                           GpuccProfile& out_prof, std::string& out_err) -> bool {
+        GpuccCompileOptions opts;
+        opts.input_files = { src };
+        opts.include_dirs = default_inc_dirs();
+        opts.compile_only = true;
+        MetalMachoOutput mo;
+        out_err.clear();
+        bool ok = gpucc_compile_metal(opts, mo, &out_prof, &out_err);
+        if (!ok) return false;
+        std::string obj = wd + "/" + tag + ".o";
+        if (!write_macho_file(mo, 0, obj)) { out_err = "write_macho_file failed"; return false; }
+        FILE* f = fopen(obj.c_str(), "rb");
+        if (!f) { out_err = "open obj failed"; return false; }
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        out_bytes.resize((size_t)(sz > 0 ? sz : 0));
+        bool rd_ok = true;
+        if (sz > 0) {
+            size_t got = fread(out_bytes.data(), 1, (size_t)sz, f);
+            if (got != (size_t)sz) rd_ok = false;
+        }
+        fclose(f);
+        if (!rd_ok) { out_err = "short read"; return false; }
+        return true;
+    };
+
+    // Default CPU UMA mode (CPU Pass 1 + CPU Decl with inline classification).
+    unsetenv("GPUCC_GPU_P1");
+    unsetenv("GPUCC_GPU_DECL");
+    std::vector<uint8_t> obj_cpu;
+    GpuccProfile prof_cpu;
+    std::string err_cpu;
+    bool ok_cpu = compile_obj("t18_cpu", obj_cpu, prof_cpu, err_cpu);
+    check(ok_cpu, "t18: CPU UMA compile ok: " + err_cpu);
+
+    // GPU fallback mode (GPU Pass 1 + GPU Decl).
+    setenv("GPUCC_GPU_P1", "1", 1);
+    setenv("GPUCC_GPU_DECL", "1", 1);
+    std::vector<uint8_t> obj_gpu;
+    GpuccProfile prof_gpu;
+    std::string err_gpu;
+    bool ok_gpu = compile_obj("t18_gpu", obj_gpu, prof_gpu, err_gpu);
+    unsetenv("GPUCC_GPU_P1");
+    unsetenv("GPUCC_GPU_DECL");
+    check(ok_gpu, "t18: GPU P1+Decl compile ok: " + err_gpu);
+
+    if (ok_cpu && ok_gpu) {
+        check(!obj_cpu.empty() && obj_cpu.size() == obj_gpu.size(),
+              "t18: object sizes identical (cpu=" + std::to_string(obj_cpu.size()) +
+              " gpu=" + std::to_string(obj_gpu.size()) + ")");
+        check(obj_cpu == obj_gpu, "t18: CPU UMA .o byte-identical to GPU P1+Decl .o");
+        printf("  [t18] obj bytes=%zu | CPU p1=%.2fms decl_wall=%.2fms decl_gpu=%.2fms | GPU p1=%.2fms decl_wall=%.2fms decl_gpu=%.2fms\n",
+               obj_cpu.size(), prof_cpu.pp_pass1_ms, prof_cpu.decl_wall_ms, prof_cpu.decl_gpu_ms,
+               prof_gpu.pp_pass1_ms, prof_gpu.decl_wall_ms, prof_gpu.decl_gpu_ms);
+    }
+
+    // Link and run both objects natively (must print 39 PASSED, 0 FAILED).
+    for (int mode = 0; mode < 2; mode++) {
+        std::string tag = (mode == 0) ? "cpu" : "gpu";
+        std::string obj = wd + "/t18_" + tag + ".o";
+        std::string exe = wd + "/t18_" + tag + "_exe";
+        CmdResult link = run_cmd("/usr/bin/clang -arch arm64 " + sh_quote(obj) + " -o " +
+                                 sh_quote(exe) + " 2>&1");
+        check(link.exit_code == 0, "t18: link " + tag + " obj: " + link.output);
+        if (link.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t18: native run " + tag + " exit 0: " + run.output);
+            check(run.output.find("39 PASSED, 0 FAILED") != std::string::npos,
+                  "t18: " + tag + " native 39 PASSED, 0 FAILED");
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 18: PASS (CPU UMA vs GPU Pass 1+Decl byte-identical, 39 PASSED 0 FAILED)\n");
+    }
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -2548,6 +2635,7 @@ int main(int argc, char** argv) {
     run_test15_kernel_features();
     run_test16_elf64_and_inline_asm();
     run_test17_kernel_pillars();
+    run_test18_uma_parity();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

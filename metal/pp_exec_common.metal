@@ -342,6 +342,7 @@ inline device const uchar* pp_tok_text(thread PpExecState& st, PpTok t) {
 
 inline bool pp_tok_eq_lit(device const uchar* p, uint len, uint l0, uint l1, uint l2, uint l3) {
     // helper for <=4-byte literals
+    (void)p;
     if (len != l0) return false;
     (void)l1; (void)l2; (void)l3;
     return true;
@@ -1400,6 +1401,7 @@ PP_NOINLINE inline void pp_handle_cont(thread PpExecState& st) {
 PP_NOINLINE inline bool pp_collect_and_start_call(thread PpExecState& st, PpTok name_tok, ushort frame_hide,
                                       uint def_id, ushort inv_hide)
 {
+    (void)frame_hide;
     VfsMacroDef def = st.defs[def_id];
     uint named = (uint)def.num_params;
     bool is_var = (def.is_variadic != 0u);
