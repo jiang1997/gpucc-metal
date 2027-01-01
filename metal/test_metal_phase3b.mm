@@ -1797,9 +1797,9 @@ struct UB11 ub = {1, 2};
     expect_fail("int a[1] = {[4] = 77};\n", "designated index out of bounds");
     {
         std::string ex = "int g = ";
-        for (int i = 0; i < 70; i++) ex += "- ";
+        for (int i = 0; i < 160; i++) ex += "- ";
         ex += "1;\n";
-        expect_fail(ex, ">64-term expression stack overflow");
+        expect_fail(ex, ">128-term expression stack overflow");
     }
     expect_fail("int g = (int)(1.5 & 2.0);\n", "unsupported float bitwise arithmetic");
     expect_fail("int g = (int)((unsigned __int128)1 << 70);\n", "unsupported >64-bit int128 shift");
@@ -1852,6 +1852,251 @@ struct UB11 ub = {1, 2};
     if (g_fail == fails_before) printf("  Test 11: PASS\n");
 }
 
+
+// ============================================================
+// Test 12: Linux 6.12.6 ARM64 remaining-gap regression suite (Decl Pass)
+// ============================================================
+static void run_test12_linux_arm64_gaps() {
+    printf("\n=== Test 12: Linux 6.12.6 ARM64 Remaining Gaps (Decl Pass) ===\n");
+    int fails_before = g_fail;
+    std::string wd = work_dir();
+    std::string src = wd + "/t12_gaps.c";
+
+    std::string csrc = std::string(R"C(
+typedef void (*fn_t)(int);
+static void fn_a(int x) { (void)x; }
+static void fn_b(int x) { (void)x; }
+struct Entry { const char *name; void *data; };
+struct Entry table[] = {
+  { "a", (fn_a == (fn_t)0) ? fn_a : fn_a },
+  { "b", ((((fn_a == (fn_t)0) ? fn_a : fn_a) == (fn_t)0) ? fn_a : fn_b) },
+};
+int fn_eq_same = (fn_a == fn_a);
+int fn_ne_null = (fn_a != 0);
+int fn_eq_null = (fn_a == 0);
+
+struct Store { int pad; char data[16]; };
+struct Store store = { 0, "hi" };
+struct Store *store_ptrs[(sizeof(store) / sizeof((store)[0])) + 1];
+char *p_store = store.data;
+struct Outer { int pre; struct Inner { int x; char name[8]; } in; };
+struct Outer outer = { 0, { 0, "abc" } };
+char *p_outer = outer.in.name;
+
+struct Pair { int first; int second; };
+struct Pair pairs[8] = {
+  [0 ... 7] = { .first = 1, .second = 2 },
+  [4] = { .first = 9 }
+};
+struct PtrPair { const void *p; };
+struct PtrPair pp[4] = { [0 ... 3] = { .p = &store } };
+void (*fns[6])(void) = { [0 ... 5] = fn_a, [2] = fn_b };
+
+struct Ftr { int id; const char *name; };
+struct Reg { const struct Ftr *reg; const char * const *names; };
+struct Reg reg = {
+  .reg = &(struct Ftr){ .id = 3, .name = "abc" },
+  .names = (const char * const []){ "LEN0033", (void *)0 },
+};
+)C");
+    // Deep nested ternary/constant expression (>64 stack entries, <=128).
+    csrc += "int deep_expr = ";
+    for (int i = 0; i < 90; i++) csrc += "(";
+    csrc += "1";
+    for (int i = 0; i < 90; i++) csrc += " ? (1 ? 42 : 0) : 0)";
+    csrc += ";\n";
+
+    check_cond(write_text(src, csrc), "t12: write source");
+    DeclRun dr;
+    bool ok = dr.run({src}, {}, {});
+    check_cond(ok, "t12: decl pass ok: " + dr.err);
+    if (!ok) return;
+    const DeclTuSlice& sl = dr.out.slice(0);
+    check_cond(sl.error_code == 0 && sl.overflow_flags == 0, "t12: 0 errors/overflows");
+    const uint8_t* d = dr.out.tu_data(0);
+    const uint8_t* ro = dr.out.tu_rodata(0);
+    const SymRec* syms = dr.out.tu_syms(0);
+    const DeclDataReloc* drels = dr.out.tu_drelocs(0);
+    auto get_sym = [&](const char* n) { return find_sym_by_name(dr.out, dr.ts, 0, n); };
+    auto sym_at_reloc = [&](uint32_t off, const std::string& target) -> bool {
+        for (uint32_t i = 0; i < sl.num_data_relocs; i++) {
+            if (drels[i].data_off != off) continue;
+            if (drels[i].sym_idx >= sl.num_syms) continue;
+            if (dr.out.sym_name(dr.ts, 0, syms[drels[i].sym_idx]) == target) return true;
+        }
+        return false;
+    };
+    auto reloc_target_idx = [&](uint32_t off, int32_t* out_add = nullptr) -> int {
+        for (uint32_t i = 0; i < sl.num_data_relocs; i++) {
+            if (drels[i].data_off == off) {
+                if (out_add) *out_add = drels[i].addend;
+                return (int)drels[i].sym_idx;
+            }
+        }
+        return -1;
+    };
+
+    // A1 deep const expr
+    {
+        const SymRec* sd = get_sym("deep_expr");
+        bool vok = false; uint32_t v = 0;
+        if (sd && sd->section == SEC_DATA && sd->val >= 0) {
+            v = (uint32_t)read_le(d + (uint32_t)sd->val, 4);
+            vok = true;
+        }
+        check_cond(vok && v == 42, "t12: deep nested ternary const expr == 42");
+    }
+
+    // A2 symbol comparisons and ternaries
+    {
+        const SymRec* eqp = get_sym("fn_eq_same");
+        const SymRec* nen = get_sym("fn_ne_null");
+        const SymRec* eqn = get_sym("fn_eq_null");
+        auto ival = [&](const SymRec* s) -> int {
+            if (!s) return -999;
+            if (s->section == SEC_BSS) return 0;
+            return (int)read_le(d + (uint32_t)s->val, 4);
+        };
+        check_cond(eqp && ival(eqp) == 1, "t12: fn_a == fn_a folds to 1");
+        check_cond(nen && ival(nen) == 1, "t12: fn_a != 0 folds to 1");
+        check_cond(eqn && ival(eqn) == 0, "t12: fn_a == 0 folds to 0");
+        const SymRec* tab = get_sym("table");
+        check_cond(tab != nullptr, "t12: table symbol");
+        if (tab) {
+            uint32_t base = (uint32_t)tab->val;
+            check_cond(sym_at_reloc(base + 8u, "fn_a"), "t12: table[0].data -> fn_a");
+            check_cond(sym_at_reloc(base + 24u, "fn_b"), "t12: table[1].data -> fn_b (nested ternary)");
+        }
+    }
+
+    // A3 bare array-member decay
+    {
+        const SymRec* ps = get_sym("p_store");
+        const SymRec* po = get_sym("p_outer");
+        int add = 0; int tgt = -1;
+        if (ps) tgt = reloc_target_idx((uint32_t)ps->val, &add);
+        check_cond(ps && tgt >= 0 && tgt < (int)sl.num_syms &&
+                   dr.out.sym_name(dr.ts, 0, syms[tgt]) == "store" && add == 4,
+                   "t12: store.data decay -> store+4");
+        add = 0; tgt = -1;
+        if (po) tgt = reloc_target_idx((uint32_t)po->val, &add);
+        check_cond(po && tgt >= 0 && tgt < (int)sl.num_syms &&
+                   dr.out.sym_name(dr.ts, 0, syms[tgt]) == "outer" && add == 8,
+                   "t12: outer.in.name decay -> outer+8");
+    }
+
+    // Global sizeof((arr)[0]) / ARRAY_SIZE bound (B5 decl-side)
+    {
+        const SymRec* sps = get_sym("store_ptrs");
+        bool ok_sz = false;
+        if (sps) {
+            TypeRec st = dr.out.tu_types(0)[sps->type_id];
+            ok_sz = (st.kind == TY_ARRAY && st.array_len == 2u && st.size == 16u);
+        }
+        check_cond(ok_sz, "t12: global sizeof(store)/sizeof((store)[0]) array bound");
+    }
+
+    // A4 range designators (aggregate replication + relocation overwrite)
+    {
+        const SymRec* sp = get_sym("pairs");
+        check_cond(sp != nullptr, "t12: pairs symbol");
+        if (sp) {
+            uint32_t b = (uint32_t)sp->val;
+            auto first_at = [&](int i) { return (int)read_le(d + b + (uint32_t)(i * 8), 4); };
+            auto second_at = [&](int i) { return (int)read_le(d + b + (uint32_t)(i * 8 + 4), 4); };
+            bool pair_ok = true;
+            for (int i = 0; i < 8; i++) {
+                int ef = (i == 4) ? 9 : 1;
+                int es = (i == 4) ? 0 : 2;
+                if (first_at(i) != ef || second_at(i) != es) pair_ok = false;
+            }
+            check_cond(pair_ok, "t12: pairs[0..7] range aggregate + [4] overwrite");
+        }
+        const SymRec* spp = get_sym("pp");
+        check_cond(spp != nullptr, "t12: pp symbol");
+        if (spp) {
+            uint32_t b = (uint32_t)spp->val;
+            bool all_store = true;
+            for (int i = 0; i < 4; i++) {
+                if (!sym_at_reloc(b + (uint32_t)(i * 8), "store")) all_store = false;
+            }
+            check_cond(all_store, "t12: pp[0..3].p reloc replicated");
+        }
+        const SymRec* sf = get_sym("fns");
+        check_cond(sf != nullptr, "t12: fns symbol");
+        if (sf) {
+            uint32_t b = (uint32_t)sf->val;
+            bool fns_ok = true;
+            for (int i = 0; i < 6; i++) {
+                const char* expect = (i == 2) ? "fn_b" : "fn_a";
+                if (!sym_at_reloc(b + (uint32_t)(i * 8), expect)) fns_ok = false;
+                if (count_relocs_at_off(dr.out, 0, b + (uint32_t)(i * 8)) != 1u) fns_ok = false;
+            }
+            check_cond(fns_ok, "t12: fns[0..5] range relocs + [2] overwrite");
+        }
+    }
+
+    // A5 global compound literals (&(T){...} and (array_type){...})
+    {
+        const SymRec* sr = get_sym("reg");
+        check_cond(sr != nullptr, "t12: reg symbol");
+        if (sr) {
+            uint32_t b = (uint32_t)sr->val;
+            int add = 0;
+            int tgt = reloc_target_idx(b, &add);
+            check_cond(tgt >= 0 && tgt < (int)sl.num_syms,
+                       "t12: reg.reg reloc to synthetic clit");
+            if (tgt >= 0 && tgt < (int)sl.num_syms) {
+                SymRec cs = syms[tgt];
+                std::string an = dr.out.sym_name(dr.ts, 0, cs);
+                check_cond(cs.kind == SYM_VAR && cs.is_synth_name != 0u &&
+                           cs.section == SEC_DATA &&
+                           an.find(".Lclit") == 0,
+                           "t12: &(struct Ftr){...} synthetic .Lclit data symbol");
+                uint32_t cb = (uint32_t)cs.val;
+                check_cond((int)read_le(d + cb, 4) == 3,
+                           "t12: clit struct .id == 3");
+                int nadd = 0;
+                int ntgt = reloc_target_idx(cb + 8u, &nadd);
+                bool name_ok = false;
+                if (ntgt >= 0 && ntgt < (int)sl.num_syms) {
+                    SymRec ns = syms[ntgt];
+                    if (ns.section == SEC_CONST && ns.val >= 0) {
+                        const char* sp = (const char*)(ro + (uint32_t)ns.val);
+                        name_ok = (memcmp(sp, "abc", 4) == 0);
+                    }
+                }
+                check_cond(name_ok, "t12: clit struct .name -> rodata \"abc\"");
+            }
+            int nadd = 0;
+            int ntgt = reloc_target_idx(b + 8u, &nadd);
+            check_cond(ntgt >= 0 && ntgt < (int)sl.num_syms,
+                       "t12: reg.names reloc to synthetic array clit");
+            if (ntgt >= 0 && ntgt < (int)sl.num_syms) {
+                SymRec ns = syms[ntgt];
+                TypeRec nt = dr.out.tu_types(0)[ns.type_id];
+                check_cond(ns.kind == SYM_VAR && ns.is_synth_name != 0u &&
+                           nt.kind == TY_ARRAY && nt.array_len == 2u,
+                           "t12: (const char * const []) clit completed len 2");
+                uint32_t nb = (uint32_t)ns.val;
+                int e0add = 0;
+                int e0 = reloc_target_idx(nb, &e0add);
+                bool s0_ok = false;
+                if (e0 >= 0 && e0 < (int)sl.num_syms) {
+                    SymRec ss = syms[e0];
+                    if (ss.section == SEC_CONST && ss.val >= 0)
+                        s0_ok = (memcmp(ro + (uint32_t)ss.val, "LEN0033", 8) == 0);
+                }
+                check_cond(s0_ok, "t12: array clit[0] -> rodata \"LEN0033\"");
+                check_cond(count_relocs_at_off(dr.out, 0, nb + 8u) == 0u &&
+                           read_le(d + nb + 8u, 8) == 0,
+                           "t12: array clit[1] == NULL");
+            }
+        }
+    }
+    if (g_fail == fails_before) printf("  Test 12: PASS\n");
+}
+
 int main(int argc, char** argv) {
     bool bench = (argc > 1 && strcmp(argv[1], "--bench") == 0);
     std::string wd = work_dir();
@@ -1875,6 +2120,7 @@ int main(int argc, char** argv) {
     run_test9_overwrite_native();
     run_test10_alignment_native();
     run_test11_misc_fixes();
+    run_test12_linux_arm64_gaps();
     printf("\n============================================================\n");
     if (g_fail == 0) printf("ALL PHASE 3B TESTS PASSED (0 failures)\n");
     else printf("PHASE 3B TESTS FAILED: %d failures\n", g_fail);

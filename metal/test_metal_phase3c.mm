@@ -2605,6 +2605,241 @@ static void run_test18_uma_parity() {
     }
 }
 
+
+// ============================================================
+// Test 19: Linux 6.12.6 ARM64 remaining-gap codegen regressions
+// (native Mach-O execution + ELF64 QEMU boot)
+// ============================================================
+static void run_test19_linux_arm64_codegen_gaps() {
+    printf("\n=== Test 19: Linux 6.12.6 ARM64 Remaining-Gap Codegen Regressions ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    // ---- Native Mach-O execution: all codegen features ----
+    {
+        std::string src = dir + "/t19_reg.c";
+        std::string exe = dir + "/t19_reg";
+        check(write_text(src, R"C(
+#include <stdio.h>
+#include <string.h>
+
+struct Link { struct Link *next; struct Link *prev; };
+
+// Function-local static struct with self-references using &(s).f,
+// &((s).f) and &(s.f) patterns (B1).
+static int local_static_self_test(void) {
+  struct LNode { struct Link a; struct Link b; int v; };
+  static struct LNode n = {
+    .a = { .next = &(n).a, .prev = &((n).a) },
+    .b = { .next = &(n.b), .prev = &(n).b },
+    .v = 11
+  };
+  return n.a.next == &n.a && n.a.prev == &n.a &&
+         n.b.next == &n.b && n.b.prev == &n.b && n.v == 11;
+}
+
+// Function-local static array with range designator + __builtin_constant_p
+// designator index (B6).
+static int local_mn_test(void) {
+  static const char mnemonics[8][3] = {
+    [0 ... 7] = "??",
+    [__builtin_constant_p(1) ? 2 : 0] = "ok",
+    [3] = "rd",
+  };
+  if (mnemonics[0][0] != '?' || mnemonics[0][2] != 0 || mnemonics[7][0] != '?') return 1;
+  if (mnemonics[2][0] != 'o' || mnemonics[2][1] != 'k' || mnemonics[2][2] != 0) return 2;
+  if (mnemonics[3][0] != 'r' || mnemonics[3][1] != 'd') return 3;
+  return 0;
+}
+
+// ARM64 "Q" / "=Q" / typeof((p)) + sizeof(*__ai_ptr) (B2).
+static unsigned int q_test(unsigned int *p, unsigned int v) {
+  typeof((p)) __ai_ptr = (p);
+  unsigned int old = 0;
+  asm volatile ("ldar %w0, %1" : "=r"(old) : "Q" (*__ai_ptr) : "memory");
+  asm volatile ("stlr %w1, %0" : "=Q" (*__ai_ptr) : "r"(v) : "memory");
+  unsigned int cur = 0;
+  asm volatile ("ldar %w0, %1" : "=r"(cur) : "Q" (*__ai_ptr) : "memory");
+  return old + cur;
+}
+static unsigned int ai_ptr_sizeof(unsigned int *p) {
+  typeof((p)) __ai_ptr = (p);
+  return (unsigned int)sizeof(*__ai_ptr);
+}
+
+// __builtin_offsetof with typeof(*p) and runtime [i] designators (B3).
+struct Off { char c; int arr[4]; };
+struct Off2 { int head; struct Off inner; };
+static int off_test(struct Off *p, int i) {
+  int a = (int)__builtin_offsetof(typeof(*p), arr);
+  int b = (int)__builtin_offsetof(struct Off, arr[i]);
+  int c = (int)__builtin_offsetof(struct Off2, inner.arr[i]);
+  return a + b + c;
+}
+
+// Local variable shadowing a global typedef (B4).
+typedef unsigned int phandle;
+static int shadow_test(void) {
+  int phandle = 1;
+  int z = (phandle = 7);
+  while ((phandle = phandle - 1)) z += 10;
+  return z + phandle;
+}
+
+// ARRAY_SIZE expression with __must_be_array in local array size (B5).
+struct A { int x; };
+static struct A garr[4];
+static int array_size_test(void) {
+  unsigned long p[(sizeof(garr) / sizeof((garr)[0]) + ((int)(sizeof(struct { int:(-!!(__builtin_types_compatible_p(typeof((garr)), typeof(&(garr)[0])))); })))) / sizeof(unsigned long) + 1] = {0};
+  p[0] = 5;
+  return (int)(sizeof(p) / sizeof(p[0])) + (int)p[0];
+}
+
+// Trailing __attribute__ after array [0] in local struct/variable (B7).
+struct FZ { int n; char type[0] __attribute__((aligned(1))); };
+static int attrs_test(void) {
+  struct LocalFZ { int n; int type[0] __attribute__((aligned(1))); } lf;
+  int arr[4] __attribute__((aligned(8))) = {1,2,3,4};
+  lf.n = 3;
+  return lf.n + arr[0] + arr[3] + (int)sizeof(struct FZ);
+}
+
+// Global compound literals &(struct){...} and (const char * const []){...} (A5).
+struct Ftr { int id; const char *name; };
+struct Reg { const struct Ftr *reg; const char * const *names; };
+static struct Reg r = {
+  .reg = &(struct Ftr){ .id = 3, .name = "abc" },
+  .names = (const char * const []){ "LEN0033", (void *)0 },
+};
+
+int main(void) {
+  int fails = 0;
+  if (!local_static_self_test()) fails++;
+  if (local_mn_test() != 0) fails++;
+  if (shadow_test() != 67) fails++;
+  { struct Off o;
+    if (off_test(&o, 2) != 4 + (4 + 8) + (8 + 8)) fails++;
+  }
+  if (array_size_test() != 6) fails++;
+  if (attrs_test() != 3 + 1 + 4 + 4) fails++;
+  if (r.reg->id != 3 || strcmp(r.reg->name, "abc") != 0) fails++;
+  if (strcmp(r.names[0], "LEN0033") != 0 || r.names[1] != 0) fails++;
+  { unsigned int x = 55; if (q_test(&x, 77) != 55 + 77 || x != 77) fails++; }
+  if (ai_ptr_sizeof(&(unsigned int){1}) != 4) fails++;
+  printf("REG_CODEGEN fails=%d\n", fails);
+  return fails != 0;
+}
+)C"), "t19: write native regression source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t19: native compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t19: native run exit 0: " + run.output);
+            check(run.output.find("REG_CODEGEN fails=0") != std::string::npos,
+                  "t19: native run output REG_CODEGEN fails=0: " + run.output);
+        }
+    }
+
+    // ---- ELF64 kernel boot (QEMU when tools available) ----
+    {
+        std::string k_c = dir + "/t19_elf64.c";
+        std::string k_o = dir + "/t19_elf64.o";
+        check(write_text(k_c, R"C(
+typedef unsigned int uint32_t;
+typedef unsigned char uint8_t;
+typedef unsigned long long uint64_t;
+#define UART0 ((volatile uint32_t *)0x09000000UL)
+static void kputs(const char *s) { while (*s) *UART0 = (uint32_t)(uint8_t)*s++; }
+struct Link { struct Link *next; struct Link *prev; };
+struct LNode { struct Link a; struct Link b; int v; };
+static int local_self_ok(void) {
+  static struct LNode n = {
+    .a = { .next = &(n).a, .prev = &((n).a) },
+    .b = { .next = &(n.b), .prev = &(n).b },
+    .v = 11
+  };
+  return n.a.next == &n.a && n.a.prev == &n.a &&
+         n.b.next == &n.b && n.b.prev == &n.b && n.v == 11;
+}
+static int local_mn_ok(void) {
+  static const char m[8][3] = {
+    [0 ... 7] = "??",
+    [__builtin_constant_p(1) ? 2 : 0] = "ok",
+    [3] = "rd",
+  };
+  return m[0][0] == '?' && m[0][2] == 0 && m[7][0] == '?' &&
+         m[2][0] == 'o' && m[2][1] == 'k' && m[2][2] == 0 &&
+         m[3][0] == 'r' && m[3][1] == 'd';
+}
+struct Off { char c; int arr[4]; };
+static uint32_t offdyn(int i) { return (uint32_t)__builtin_offsetof(struct Off, arr[i]); }
+static uint32_t qload(uint32_t *p) {
+  typeof((p)) __ai_ptr = (p);
+  uint32_t old = 0;
+  asm volatile("ldar %w0, %1" : "=r"(old) : "Q" (*__ai_ptr) : "memory");
+  return old + (uint32_t)sizeof(*__ai_ptr);
+}
+void kernel_main(void) {
+  int fails = 0;
+  if (!local_self_ok()) fails++;
+  if (!local_mn_ok()) fails++;
+  if (offdyn(2) != 12u) fails++;
+  uint32_t w = 0x50u;
+  if (qload(&w) != 0x50u + 4u) fails++;
+  if (fails == 0) kputs("ELF64_GAPS_OK\n");
+  else kputs("ELF64_GAPS_FAIL\n");
+  uint64_t psci_off = 0x84000008ULL;
+  asm volatile("mov x0, %0\n\thvc #0" : : "r"(psci_off) : "x0", "memory");
+}
+)C"), "t19: write ELF64 kernel source");
+        CmdResult kc = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -mgeneral-regs-only -c " +
+                               sh_quote(k_c) + " -o " + sh_quote(k_o) + " 2>&1");
+        check(kc.exit_code == 0, "t19: compile ELF64 kernel object ok: " + kc.output);
+        if (kc.exit_code == 0) {
+            CmdResult fi = run_cmd("file " + sh_quote(k_o) + " 2>&1");
+            check(fi.output.find("ELF 64-bit LSB relocatable, ARM aarch64") != std::string::npos,
+                  "t19: ELF64 AArch64 object verified: " + fi.output);
+            bool have_qemu = (access("/opt/homebrew/bin/qemu-system-aarch64", X_OK) == 0 &&
+                              access("/opt/homebrew/bin/aarch64-elf-ld", X_OK) == 0 &&
+                              access("/opt/homebrew/bin/aarch64-elf-as", X_OK) == 0);
+            if (have_qemu) {
+                std::string boot_s = dir + "/t19_boot.S";
+                std::string boot_o = dir + "/t19_boot.o";
+                std::string ld_s = dir + "/t19_link.ld";
+                std::string elf = dir + "/t19.elf";
+                check(write_text(boot_s,
+                    ".section .text.boot, \"ax\"\n.globl _start\n_start:\n"
+                    "  adrp x0, _stack_top\n  add x0, x0, :lo12:_stack_top\n  mov sp, x0\n"
+                    "  bl kernel_main\n1: wfi\n  b 1b\n"), "t19: write boot.S");
+                check(write_text(ld_s,
+                    "ENTRY(_start)\nSECTIONS {\n  . = 0x40080000;\n"
+                    "  .text : { *(.text.boot) *(.text*) }\n"
+                    "  .rodata : ALIGN(16) { *(.rodata*) }\n"
+                    "  .data : ALIGN(16) { *(.data*) }\n"
+                    "  .bss : ALIGN(16) { *(.bss*) *(COMMON) }\n"
+                    "  . = ALIGN(16); . += 65536; _stack_top = .;\n}\n"), "t19: write linker.ld");
+                CmdResult asr = run_cmd("/opt/homebrew/bin/aarch64-elf-as " + sh_quote(boot_s) +
+                                        " -o " + sh_quote(boot_o) + " 2>&1");
+                check(asr.exit_code == 0, "t19: assemble boot.S: " + asr.output);
+                CmdResult ldr = run_cmd("/opt/homebrew/bin/aarch64-elf-ld -T " + sh_quote(ld_s) + " " +
+                                        sh_quote(boot_o) + " " + sh_quote(k_o) + " -o " + sh_quote(elf) + " 2>&1");
+                check(ldr.exit_code == 0, "t19: link ELF64 kernel: " + ldr.output);
+                if (ldr.exit_code == 0) {
+                    CmdResult qr = run_cmd("/opt/homebrew/bin/qemu-system-aarch64 -M virt -cpu cortex-a72 -m 128M -nographic -kernel " +
+                                           sh_quote(elf) + " 2>&1");
+                    check(qr.exit_code == 0, "t19: QEMU exit 0: " + qr.output);
+                    check(qr.output.find("ELF64_GAPS_OK") != std::string::npos,
+                          "t19: QEMU ELF64 runtime output ELF64_GAPS_OK: " + qr.output);
+                }
+            }
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 19: PASS (native Mach-O + ELF64 QEMU runtime)\n");
+    }
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -2639,6 +2874,7 @@ int main(int argc, char** argv) {
     run_test16_elf64_and_inline_asm();
     run_test17_kernel_pillars();
     run_test18_uma_parity();
+    run_test19_linux_arm64_codegen_gaps();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

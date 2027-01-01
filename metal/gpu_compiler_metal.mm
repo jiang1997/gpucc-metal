@@ -393,7 +393,7 @@ bool gpucc_compile_metal(
                     uint32_t sz = sv.size ? sv.size : 1u;
                     uint32_t al = sv.align ? sv.align : 1u;
                     if (al > 4096u) al = 4096u;
-                    std::string nm = "Lsv$" + std::to_string((unsigned long long)ji) + "$" +
+                    std::string nm = "lsv$" + std::to_string((unsigned long long)ji) + "$" +
                                      std::to_string(k);
                     if (sv.has_init != 0u) {
                         if (sv.init_off + sv.init_len > js.sinit_size) {
