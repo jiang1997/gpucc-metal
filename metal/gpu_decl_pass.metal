@@ -5045,6 +5045,8 @@ inline void decl_pass_run_tu(
                     pos++;
                     DeclAttrs sat;
                     sat.packed = C->attr_packed; sat.weak = C->attr_weak; sat.aligned = C->attr_aligned;
+                    sat.alias_off = 0u; sat.alias_len = 0u;
+                    sat.sec_off = C->attr_sec_off; sat.sec_len = C->attr_sec_len;
                     decl_parse_attributes(E, &pos, &sat);
                     uint tag_off = 0u, tag_len = 0u;
                     ulong tag_h = 0UL;
@@ -5119,6 +5121,11 @@ inline void decl_pass_run_tu(
                         } else {
                             tid = ex;
                         }
+                        C->attr_packed = sat.packed;
+                        C->attr_weak = sat.weak;
+                        C->attr_aligned = sat.aligned;
+                        C->attr_sec_off = sat.sec_off;
+                        C->attr_sec_len = sat.sec_len;
                         C->base_tid = tid;
                         continue;
                     } else {

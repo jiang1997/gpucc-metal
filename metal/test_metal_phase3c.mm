@@ -3626,6 +3626,207 @@ int main(void) {
     }
 }
 
+
+// Test 26: overflow builtins 128-bit exact + __is_constexpr/castable_to_type
+// + DEFINE_FLEX object-size tracking (Linux 6.12.6 lib/overflow_kunit.c).
+static void run_test26_overflow_flex_e2e() {
+    printf("\n=== Test 26: Overflow Builtins, __is_constexpr, DEFINE_FLEX (E2E) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    {
+        std::string src = dir + "/t26_overflow_flex.c";
+        std::string exe = dir + "/t26_overflow_flex";
+        check(write_text(src, R"C(
+#include <stdio.h>
+#include <stdint.h>
+typedef int8_t s8; typedef uint8_t u8;
+typedef int16_t s16; typedef uint16_t u16;
+typedef int32_t s32; typedef uint32_t u32;
+typedef int64_t s64; typedef uint64_t u64;
+typedef unsigned long size_t;
+#define __force
+#define is_signed_type(type) (((type)(-1)) < (__force type)1)
+#define is_unsigned_type(type) (!is_signed_type(type))
+#define __type_half_max(type) ((type)1 << (8*sizeof(type) - 1 - is_signed_type(type)))
+#define __type_max(T) ((T)((__type_half_max(T) - 1) + __type_half_max(T)))
+#define type_max(t) __type_max(typeof(t))
+#define __type_min(T) ((T)((T)-type_max(T)-(T)1))
+#define type_min(t) __type_min(typeof(t))
+#define __is_constexpr(x) (sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))
+#define __overflows_type_constexpr(x, T) ( \
+    is_unsigned_type(typeof(x)) ? (x) > type_max(T) : \
+    is_unsigned_type(typeof(T)) ? (x) < 0 || (x) > type_max(T) : \
+    (x) < type_min(T) || (x) > type_max(T))
+#define castable_to_type(n, T) __builtin_choose_expr(__is_constexpr(n), !__overflows_type_constexpr(n, T), __builtin_types_compatible_p(typeof(n), typeof(T)))
+#define __same_type(a, b) __builtin_types_compatible_p(typeof(a), typeof(b))
+#define BUILD_BUG_ON_ZERO(e) (sizeof(struct { int : -!!(e); }))
+#define __must_be_array(a) BUILD_BUG_ON_ZERO(__same_type((a), &(a)[0]))
+#define flex_array_size(p, member, count) \
+  __builtin_choose_expr(__is_constexpr(count), \
+    (count) * sizeof(*(p)->member) + __must_be_array((p)->member), 0)
+#define struct_size(p, member, count) \
+  __builtin_choose_expr(__is_constexpr(count), \
+    sizeof(*(p)) + flex_array_size(p, member, count), 0)
+#define struct_size_t(type, member, count) struct_size((type *)0, member, count)
+#define _DEFINE_FLEX(type, name, member, count, initializer...) \
+  _Static_assert(__builtin_constant_p(count), "const"); \
+  union { u8 bytes[struct_size_t(type, member, count)]; type obj; } name##_u initializer; \
+  type *name = (type *)&name##_u
+#define DEFINE_FLEX(TYPE, NAME, MEMBER, COUNTER, COUNT) \
+  _DEFINE_FLEX(TYPE, NAME, MEMBER, COUNT, = { .obj.COUNTER = COUNT, })
+#define DEFINE_RAW_FLEX(type, name, member, count) _DEFINE_FLEX(type, name, member, count, = {})
+#define __struct_size(p) __builtin_object_size(p, 0)
+struct foo { int a; u32 counter; s16 array[]; };
+struct bar { int a; u32 counter; s16 array[]; };
+static int fails = 0;
+#define CHK(name, expr, exp) do { if (((expr) != 0) != ((exp) != 0)) { printf("FAIL %s got=%d exp=%d\n", name, (int)(expr), (int)(exp)); fails++; } } while (0)
+int main(void) {
+  s8 r8; u8 ru8; s16 r16; u16 ru16; s32 r32; u32 ru32; s64 r64; u64 ru64; s16 rs16; u64 ud;
+  CHK("s8add_ok", __builtin_add_overflow((s8)100, (s8)20, &r8), 0);
+  CHK("s8add_of", __builtin_add_overflow((s8)100, (s8)30, &r8), 1);
+  CHK("u8add_ok", __builtin_add_overflow((u8)200, (u8)20, &ru8), 0);
+  CHK("u8add_of", __builtin_add_overflow((u8)200, (u8)100, &ru8), 1);
+  CHK("s16add_of", __builtin_add_overflow((s16)-20000, (s16)-20000, &r16), 1);
+  CHK("s16add_ok", __builtin_add_overflow((s16)1000, (s16)-2000, &r16), 0);
+  CHK("u16add_of", __builtin_add_overflow((u16)60000, (u16)10000, &ru16), 1);
+  CHK("s32sub_of", __builtin_sub_overflow((s32)INT32_MIN, (s32)1, &r32), 1);
+  CHK("u32sub_of", __builtin_sub_overflow((u32)0, (u32)1, &ru32), 1);
+  CHK("s64add_of", __builtin_add_overflow((s64)INT64_MAX, (s64)1, &r64), 1);
+  CHK("u64add_of", __builtin_add_overflow((u64)UINT64_MAX, (u64)1, &ru64), 1);
+  CHK("s64sub_of", __builtin_sub_overflow((s64)INT64_MIN, (s64)1, &r64), 1);
+  CHK("s64mul_of", __builtin_mul_overflow((s64)-1, (s64)INT64_MIN, &r64), 1);
+  CHK("s64mul_ok", __builtin_mul_overflow((s64)-1, (s64)INT64_MAX, &r64), 0);
+  CHK("u64mul_max", __builtin_mul_overflow((u64)UINT64_MAX, (u64)UINT64_MAX, &ru64), 1);
+  CHK("u64mul_one", __builtin_mul_overflow((u64)UINT64_MAX, (u64)1, &ru64), 0);
+  CHK("mixed_u64", __builtin_add_overflow((s64)-1, (u64)0, &ud), 1);
+  CHK("mixed_ok", __builtin_add_overflow((s64)1, (u64)2, &ud), 0);
+  CHK("u64_to_s64", __builtin_add_overflow((u64)0x8000000000000000ULL, (u64)0, &r64), 1);
+  CHK("narrow_s16", __builtin_add_overflow((s64)-32769, (s64)0, &rs16), 1);
+  CHK("narrow_s16ok", __builtin_add_overflow((s64)-32768, (s64)0, &rs16), 0);
+
+  s8 s8var = 0; u8 u8var = 0; s64 s64var = 0; u64 u64var = 0;
+  s32 t1 = INT32_MIN; s64 t2 = 0; unsigned long big = ~0UL; signed long small = -2147483648L;
+  CHK("ice_lit", __is_constexpr(5), 1);
+  CHK("ice_neg", __is_constexpr(-16), 1);
+  CHK("ice_cast", __is_constexpr((int)5), 1);
+  CHK("ice_arith", __is_constexpr(1 + 2), 1);
+  CHK("ice_tern", __is_constexpr(1 ? 7 : 9), 1);
+  CHK("ice_tmin", __is_constexpr(type_min(u8)), 1);
+  CHK("ice_castlong", __is_constexpr((signed long)((signed char)(-127-1)) - 1), 1);
+  CHK("ice_var", __is_constexpr(s8var), 0);
+  CHK("ice_big", __is_constexpr(big), 0);
+  CHK("ice_small", __is_constexpr(small), 0);
+  CHK("ovf_c_neg", __overflows_type_constexpr(-16, s64), 0);
+  CHK("ovf_c_cast", __overflows_type_constexpr((signed long)((signed char)(-127-1)) - 1, s8), 1);
+  CHK("ovf_c_tmin", __overflows_type_constexpr(type_min(u8), s8var), 0);
+  CHK("ovf_c_var", __overflows_type_constexpr(t1, t2), 0);
+  CHK("cast_tmin", castable_to_type(type_min(u8), s8var), 1);
+  CHK("cast_neg", castable_to_type(-16, s64), 1);
+  CHK("cast_bad", castable_to_type((signed long)((signed char)(-127-1)) - 1, s8), 0);
+  CHK("cast_var", castable_to_type(s8var, u8), 0);
+  CHK("cast_tmin64", castable_to_type(type_min(u64), s64var), 1);
+  CHK("cast_big", castable_to_type(big, u8var), 0);
+
+  DEFINE_RAW_FLEX(struct foo, two_but_zero, array, 2);
+  DEFINE_RAW_FLEX(struct bar, two, array, 2);
+  DEFINE_FLEX(struct foo, eight, array, counter, 8);
+  DEFINE_FLEX(struct foo, empty, array, counter, 0);
+  char *unk = 0;
+  size_t u = __builtin_object_size(unk, 0);
+  CHK("flex_raw", __struct_size(two_but_zero) == 12, 1);
+  CHK("flex_two", __struct_size(two) == 12, 1);
+  CHK("flex_eight", __struct_size(eight) == 24, 1);
+  CHK("flex_empty", __struct_size(empty) == 8, 1);
+  CHK("flex_unk", u == 0xFFFFFFFFFFFFFFFFULL, 1);
+  CHK("flex_unk_hi", (u >> 32) == 0xFFFFFFFFUL, 1);
+  CHK("flex_union_sz", sizeof(two_but_zero_u) == 12 && sizeof(two_u) == 12 &&
+                      sizeof(eight_u) == 24 && sizeof(empty_u) == 8, 1);
+  printf("TEST26 fails=%d unk=%llx\n", fails, (unsigned long long)u);
+  return fails != 0;
+}
+)C"), "t26: write native source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t26: native compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t26: native run exit 0: " + run.output);
+            check(run.output.find("TEST26 fails=0") != std::string::npos,
+                  "t26: overflow/constexpr/DEFINE_FLEX native match: " + run.output);
+            check(run.output.find("unk=ffffffffffffffff") != std::string::npos,
+                  "t26: unknown object size full 64-bit: " + run.output);
+        }
+    }
+
+    {
+        std::string src = dir + "/t26_overflow_elf64.c";
+        std::string obj = dir + "/t26_overflow_elf64.o";
+        check(write_text(src, R"C(
+typedef signed char s8; typedef unsigned char u8;
+typedef short s16; typedef unsigned short u16;
+typedef int s32; typedef unsigned int u32;
+typedef long s64; typedef unsigned long u64;
+typedef unsigned long size_t;
+#define __force
+#define is_signed_type(type) (((type)(-1)) < (__force type)1)
+#define is_unsigned_type(type) (!is_signed_type(type))
+#define __type_half_max(type) ((type)1 << (8*sizeof(type) - 1 - is_signed_type(type)))
+#define __type_max(T) ((T)((__type_half_max(T) - 1) + __type_half_max(T)))
+#define type_max(t) __type_max(typeof(t))
+#define __type_min(T) ((T)((T)-type_max(T)-(T)1))
+#define type_min(t) __type_min(typeof(t))
+#define __is_constexpr(x) (sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))
+#define __overflows_type_constexpr(x, T) ( \
+    is_unsigned_type(typeof(x)) ? (x) > type_max(T) : \
+    is_unsigned_type(typeof(T)) ? (x) < 0 || (x) > type_max(T) : \
+    (x) < type_min(T) || (x) > type_max(T))
+#define castable_to_type(n, T) __builtin_choose_expr(__is_constexpr(n), !__overflows_type_constexpr(n, T), __builtin_types_compatible_p(typeof(n), typeof(T)))
+#define __same_type(a, b) __builtin_types_compatible_p(typeof(a), typeof(b))
+#define BUILD_BUG_ON_ZERO(e) (sizeof(struct { int : -!!(e); }))
+#define __must_be_array(a) BUILD_BUG_ON_ZERO(__same_type((a), &(a)[0]))
+#define flex_array_size(p, member, count) \
+  __builtin_choose_expr(__is_constexpr(count), \
+    (count) * sizeof(*(p)->member) + __must_be_array((p)->member), 0)
+#define struct_size(p, member, count) \
+  __builtin_choose_expr(__is_constexpr(count), \
+    sizeof(*(p)) + flex_array_size(p, member, count), 0)
+#define struct_size_t(type, member, count) struct_size((type *)0, member, count)
+struct foo { int a; u32 counter; s16 array[]; };
+#define _DEFINE_FLEX(type, name, member, count, initializer...) \
+  union { u8 bytes[struct_size_t(type, member, count)]; type obj; } name##_u initializer; \
+  type *name = (type *)&name##_u
+volatile u64 sink;
+int check26(void) {
+  s64 r64; u64 ru64; s16 rs16; u64 ud;
+  volatile int f = 0;
+  f += __builtin_mul_overflow((s64)-1, (s64)(-9223372036854775807L - 1L), &r64);
+  f += __builtin_mul_overflow((u64)-1UL, (u64)-1UL, &ru64);
+  f += __builtin_add_overflow((s64)-1, (u64)0, &ud);
+  f += __builtin_add_overflow((s64)-32769, (s64)0, &rs16);
+  f += __overflows_type_constexpr(-16, s64);
+  f += castable_to_type(type_min(u8), s64);
+  f += !castable_to_type((signed long)((signed char)(-127 - 1)) - 1, s8);
+  _DEFINE_FLEX(struct foo, flexv, array, 2, = {});
+  sink = __builtin_object_size(flexv, 0);
+  sink += __builtin_object_size((char *)0, 0);
+  return f;
+}
+)C"), "t26: write ELF64 source");
+        CmdResult ec = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -mgeneral-regs-only -nostdinc -c " +
+                               sh_quote(src) + " -o " + sh_quote(obj) + " 2>&1");
+        check(ec.exit_code == 0, "t26: ELF64 compile ok: " + ec.output);
+        if (ec.exit_code == 0) {
+            CmdResult fi = run_cmd("file " + sh_quote(obj) + " 2>&1");
+            check(fi.output.find("ELF 64-bit LSB relocatable, ARM aarch64") != std::string::npos,
+                  "t26: ELF64 AArch64 object verified: " + fi.output);
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 26: PASS (128-bit overflow above, constexpr/flex, native + ELF64)\n");
+    }
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -3667,6 +3868,7 @@ int main(int argc, char** argv) {
     run_test23_const_local_mutation_e2e();
     run_test24_clit_incomplete_array_e2e();
     run_test25_brace_elision_e2e();
+    run_test26_overflow_flex_e2e();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
