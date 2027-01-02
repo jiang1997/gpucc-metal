@@ -3827,6 +3827,497 @@ int check26(void) {
     }
 }
 
+// Test 27: -ftrivial-auto-var-init=zero (Linux CONFIG_INIT_STACK_ALL_ZERO +
+// lib/stackinit_kunit.c) and typeof(fn) function redeclaration.
+// Every automatic local (uninitialized scalars/arrays/structs/unions, plus
+// partial/full runtime aggregate initializers and compound literals) must have
+// all bytes - including internal/trailing padding holes - zeroed before any
+// initializer runs. A dirty_stack() helper fills the reused stack region with
+// 0xFF first so any unzeroed byte is detected deterministically by memcmp.
+static void run_test27_auto_var_init_e2e() {
+    printf("\n=== Test 27: -ftrivial-auto-var-init=zero + typeof(fn) decl (E2E) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    {
+        std::string src = dir + "/t27_auto_init.c";
+        std::string exe = dir + "/t27_auto_init";
+        std::string exe_uninit = dir + "/t27_auto_init_uninit";
+        std::string exe_pattern = dir + "/t27_auto_init_pattern";
+        std::string elf_o = dir + "/t27_auto_init_elf64.o";
+        check(write_text(src, R"C(
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long u64;
+typedef unsigned long size_t;
+extern void *memset(void *dst, int c, size_t n);
+extern int memcmp(const void *a, const void *b, size_t n);
+extern int printf(const char *fmt, ...);
+
+struct small_hole { size_t one; char two; int three; unsigned long four; };
+struct trailing_hole { char *one; char *two; char *three; char four; };
+struct big_hole { u8 one; u8 two; u8 three; u8 four __attribute__((aligned(64))); } __attribute__((aligned(64)));
+union test_union { unsigned long l; struct { u8 a; u32 b; } s; };
+
+static volatile u8 g_sink;
+static __attribute__((noinline)) void dirty_stack(void) {
+    volatile u8 buf[1024];
+    for (int i = 0; i < 1024; i++) buf[i] = 0xFF;
+    g_sink = buf[7];
+}
+static __attribute__((noinline)) int check_none(void) {
+    u8 a; u16 b; u32 c; u64 d;
+    u8 arr[16];
+    struct small_hole s1;
+    struct trailing_hole s2;
+    struct big_hole s3;
+    union test_union u1;
+    int fails = 0;
+    if (a || b || c || d) fails++;
+    u8 zarr[16];
+    memset(zarr, 0, sizeof(zarr));
+    if (memcmp(arr, zarr, sizeof(arr)) != 0) fails++;
+    struct small_hole zs; struct trailing_hole zt; struct big_hole zb; union test_union zu;
+    memset(&zs, 0, sizeof(zs)); if (memcmp(&s1, &zs, sizeof(s1)) != 0) fails++;
+    memset(&zt, 0, sizeof(zt)); if (memcmp(&s2, &zt, sizeof(s2)) != 0) fails++;
+    memset(&zb, 0, sizeof(zb)); if (memcmp(&s3, &zb, sizeof(s3)) != 0) fails++;
+    memset(&zu, 0, sizeof(zu)); if (memcmp(&u1, &zu, sizeof(u1)) != 0) fails++;
+    return fails;
+}
+static __attribute__((noinline)) int check_inits(void) {
+    int fails = 0;
+    struct small_hole exp;
+    struct small_hole s1 = { .two = 5 };
+    memset(&exp, 0, sizeof(exp)); exp.two = 5;
+    if (memcmp(&s1, &exp, sizeof(s1)) != 0) fails++;
+    struct small_hole s2;
+    s2.two = 0;
+    memset(&exp, 0, sizeof(exp));
+    if (memcmp(&s2, &exp, sizeof(s2)) != 0) fails++;
+    struct small_hole s3;
+    s3.one = 3; s3.two = 4; s3.three = 5; s3.four = 6;
+    memset(&exp, 0, sizeof(exp)); exp.one = 3; exp.two = 4; exp.three = 5; exp.four = 6;
+    if (memcmp(&s3, &exp, sizeof(s3)) != 0) fails++;
+    struct small_hole s4;
+    s4 = (struct small_hole){ .two = 7 };
+    memset(&exp, 0, sizeof(exp)); exp.two = 7;
+    if (memcmp(&s4, &exp, sizeof(s4)) != 0) fails++;
+    struct trailing_hole t1 = { .one = (char *)1, .four = 7 };
+    struct trailing_hole et;
+    memset(&et, 0, sizeof(et)); et.one = (char *)1; et.four = 7;
+    if (memcmp(&t1, &et, sizeof(t1)) != 0) fails++;
+    struct trailing_hole t2;
+    t2.one = (char *)1; t2.two = (char *)2; t2.three = (char *)3; t2.four = 4;
+    memset(&et, 0, sizeof(et)); et.one = (char *)1; et.two = (char *)2; et.three = (char *)3; et.four = 4;
+    if (memcmp(&t2, &et, sizeof(t2)) != 0) fails++;
+    struct big_hole b1 = { .four = 9 };
+    struct big_hole eb;
+    memset(&eb, 0, sizeof(eb)); eb.four = 9;
+    if (memcmp(&b1, &eb, sizeof(b1)) != 0) fails++;
+    struct big_hole b2;
+    b2.one = 1; b2.two = 2; b2.three = 3; b2.four = 4;
+    memset(&eb, 0, sizeof(eb)); eb.one = 1; eb.two = 2; eb.three = 3; eb.four = 4;
+    if (memcmp(&b2, &eb, sizeof(b2)) != 0) fails++;
+    int x = 42;
+    if (x != 42) fails++;
+    return fails;
+}
+static __attribute__((noinline)) int check_runtime_inits(
+    struct small_hole *arg, struct trailing_hole *targ, struct big_hole *barg) {
+    int fails = 0;
+    /* Partial runtime brace initializer: unmentioned fields + padding holes zero. */
+    struct small_hole s = { .two = arg->two, .three = arg->three };
+    struct small_hole se;
+    memset(&se, 0, sizeof(se)); se.two = arg->two; se.three = arg->three;
+    if (memcmp(&s, &se, sizeof(s)) != 0) fails++;
+    /* Full runtime brace initializer: trailing padding hole still zero. */
+    struct trailing_hole t = { .one = targ->one, .two = targ->two, .three = targ->three, .four = targ->four };
+    struct trailing_hole te;
+    memset(&te, 0, sizeof(te)); te.one = targ->one; te.two = targ->two; te.three = targ->three; te.four = targ->four;
+    if (memcmp(&t, &te, sizeof(t)) != 0) fails++;
+    /* Full runtime brace initializer on large aligned struct: all holes zero. */
+    struct big_hole b = { .one = barg->one, .two = barg->two, .three = barg->three, .four = barg->four };
+    struct big_hole be;
+    memset(&be, 0, sizeof(be)); be.one = barg->one; be.two = barg->two; be.three = barg->three; be.four = barg->four;
+    if (memcmp(&b, &be, sizeof(b)) != 0) fails++;
+    return fails;
+}
+static inline int my_helper(int a, int b) { return a + b; }
+typeof(my_helper) my_redecl;
+int my_redecl(int a, int b) { return my_helper(a, b) + 1; }
+#ifndef ELF_ONLY
+int main(void) {
+    int fails = 0;
+    struct small_hole in_s = { .one = 11, .two = 5, .three = 7, .four = 13 };
+    struct trailing_hole in_t;
+    in_t.one = (char *)1; in_t.two = (char *)2; in_t.three = (char *)3; in_t.four = 4;
+    struct big_hole in_b = { .one = 1, .two = 2, .three = 3, .four = 4 };
+    dirty_stack();
+    fails += check_none();
+    dirty_stack();
+    fails += check_inits();
+    dirty_stack();
+    fails += check_runtime_inits(&in_s, &in_t, &in_b);
+    if (my_redecl(3, 4) != 8) fails++;
+    printf("T27 fails=%d\n", fails);
+    return fails != 0;
+}
+#endif
+)C"), "t27: write source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " -ftrivial-auto-var-init=zero " + sh_quote(src) +
+                                 " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t27: compile/link with -ftrivial-auto-var-init=zero: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t27: native run exit 0: " + run.output);
+            check(run.output.find("T27 fails=0") != std::string::npos,
+                  "t27: native T27 fails=0 (all stack bytes zeroed): " + run.output);
+        }
+        CmdResult cu = run_cmd(sh_quote(cli) + " -ftrivial-auto-var-init=uninitialized " + sh_quote(src) +
+                               " -o " + sh_quote(exe_uninit) + " 2>&1");
+        check(cu.exit_code == 0, "t27: accept -ftrivial-auto-var-init=uninitialized: " + cu.output);
+        CmdResult cp = run_cmd(sh_quote(cli) + " -ftrivial-auto-var-init=pattern " + sh_quote(src) +
+                               " -o " + sh_quote(exe_pattern) + " 2>&1");
+        check(cp.exit_code == 0, "t27: accept -ftrivial-auto-var-init=pattern: " + cp.output);
+        CmdResult ce = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -mgeneral-regs-only -nostdinc -DELF_ONLY -ftrivial-auto-var-init=zero -c " +
+                               sh_quote(src) + " -o " + sh_quote(elf_o) + " 2>&1");
+        check(ce.exit_code == 0, "t27: ELF64 compile with -ftrivial-auto-var-init=zero: " + ce.output);
+        if (ce.exit_code == 0) {
+            CmdResult fi = run_cmd("file " + sh_quote(elf_o) + " 2>&1");
+            check(fi.output.find("ELF 64-bit LSB relocatable, ARM aarch64") != std::string::npos,
+                  "t27: ELF64 AArch64 object verified: " + fi.output);
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 27: PASS (-ftrivial-auto-var-init=zero zero-pads all stack locals + typeof(fn) decl)\n");
+    }
+}
+
+// Test 28: __typeof__(type-name) with array dimensions that are constant
+// expressions (e.g. Linux arm64 DEFINE_PER_CPU_ALIGNED(unsigned long
+// [IRQ_STACK_SIZE/sizeof(long)], irq_stack)). The array length must be
+// evaluated, not collapsed to an incomplete/pointer-sized object.
+static void run_test28_typeof_array_dim_e2e() {
+    printf("\n=== Test 28: typeof(type-name) Array Dimension Expressions (E2E) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    {
+        std::string src = dir + "/t28_typeof_array.c";
+        std::string exe = dir + "/t28_typeof_array";
+        check(write_text(src, R"C(
+#include <stdio.h>
+#define IRQ_STACK_SIZE (1 << 12)
+#define IRQ_WORDS (IRQ_STACK_SIZE / sizeof(unsigned long))
+__typeof__(unsigned long [IRQ_WORDS]) irq_stack;
+static unsigned long guard_after_irq = 0x1122334455667788UL;
+__typeof__(unsigned long [(3 * 7 + 5)]) expr_stack;
+static unsigned long guard_after_expr = 0x8877665544332211UL;
+int main(void) {
+  int fails = 0;
+  if (sizeof(irq_stack) != IRQ_STACK_SIZE) fails++;
+  if (sizeof(expr_stack) != (26 * sizeof(unsigned long))) fails++;
+  irq_stack[0] = 0xaaUL;
+  irq_stack[IRQ_WORDS - 1] = 0xbbUL;
+  expr_stack[0] = 0xccUL;
+  expr_stack[25] = 0xddUL;
+  if (guard_after_irq != 0x1122334455667788UL) fails++;
+  if (guard_after_expr != 0x8877665544332211UL) fails++;
+  if (irq_stack[0] != 0xaaUL || irq_stack[IRQ_WORDS - 1] != 0xbbUL) fails++;
+  if (expr_stack[0] != 0xccUL || expr_stack[25] != 0xddUL) fails++;
+  printf("TEST28 fails=%d irq_sz=%lu expr_sz=%lu\n", fails,
+         (unsigned long)sizeof(irq_stack), (unsigned long)sizeof(expr_stack));
+  return fails != 0;
+}
+)C"), "t28: write native source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t28: native compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t28: native run exit 0: " + run.output);
+            check(run.output.find("TEST28 fails=0 irq_sz=4096 expr_sz=208") != std::string::npos,
+                  "t28: typeof(type-name) array dimensions native match: " + run.output);
+        }
+    }
+
+    {
+        std::string src = dir + "/t28_typeof_array_elf64.c";
+        std::string obj = dir + "/t28_typeof_array_elf64.o";
+        check(write_text(src, R"C(
+#define IRQ_STACK_SIZE (1 << 12)
+#define IRQ_WORDS (IRQ_STACK_SIZE / sizeof(unsigned long))
+__typeof__(unsigned long [IRQ_WORDS]) irq_stack;
+unsigned long after_irq = 1;
+__typeof__(unsigned long [(3 * 7 + 5)]) expr_stack;
+unsigned long after_expr = 2;
+unsigned long touch28(void) {
+  irq_stack[0] = 3;
+  irq_stack[IRQ_WORDS - 1] = 4;
+  expr_stack[25] = 5;
+  return irq_stack[0] + irq_stack[IRQ_WORDS - 1] + expr_stack[25] + after_irq + after_expr;
+}
+)C"), "t28: write ELF64 source");
+        CmdResult ec = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -mgeneral-regs-only -nostdinc -c " +
+                               sh_quote(src) + " -o " + sh_quote(obj) + " 2>&1");
+        check(ec.exit_code == 0, "t28: ELF64 compile ok: " + ec.output);
+        if (ec.exit_code == 0) {
+            CmdResult fi = run_cmd("file " + sh_quote(obj) + " 2>&1");
+            check(fi.output.find("ELF 64-bit LSB relocatable, ARM aarch64") != std::string::npos,
+                  "t28: ELF64 AArch64 object verified: " + fi.output);
+            const bool have_elf_readelf = (access("/opt/homebrew/bin/aarch64-elf-readelf", X_OK) == 0);
+            if (have_elf_readelf) {
+                CmdResult re = run_cmd("/opt/homebrew/bin/aarch64-elf-readelf -sW " + sh_quote(obj) + " 2>&1");
+                check(re.exit_code == 0, "t28: readelf -sW ELF64 object: " + re.output);
+                check(readelf_sym_line_has(re.output, "irq_stack", " 0000000000000000 ") &&
+                      readelf_sym_line_has(re.output, "irq_stack", " OBJECT "),
+                      "t28: ELF64 irq_stack starts at section offset 0: " + re.output);
+                check(readelf_sym_line_has(re.output, "expr_stack", " 0000000000001000 ") &&
+                      readelf_sym_line_has(re.output, "expr_stack", " OBJECT "),
+                      "t28: ELF64 expr_stack follows full 4096-byte irq_stack: " + re.output);
+            }
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 28: PASS (typeof(type-name) array dimension expressions, native + ELF64)\n");
+    }
+}
+
+// Test 29: kernel codegen regressions: transparent_union call ABI, GNU
+// case low ... high ranges, __builtin_choose_expr inside __typeof__
+// declarations/parameters (Linux syscall __SC_LONG wrappers), and complex
+// per_cpu/READ_ONCE typeof chains.
+static void run_test29_linux_abi_regressions_e2e() {
+    printf("\n=== Test 29: transparent_union, GNU case ranges, choose_expr typeof (E2E) ===\n");
+    int fails_before = g_fail;
+    std::string dir = make_work_dir();
+    std::string cli = std::string(METAL_SRC_DIR) + "/build/gpucc-metal";
+
+    {
+        std::string src = dir + "/t29_linux_abi.c";
+        std::string exe = dir + "/t29_linux_abi";
+        check(write_text(src, R"C(
+#include <stdio.h>
+typedef union {
+  int *ip;
+  long *lp;
+} arg_t __attribute__((__transparent_union__));
+
+static int sum_first(arg_t a, int n) {
+  int s = 0;
+  for (int i = 0; i < n; i++) s += a.ip[i];
+  return s;
+}
+
+static int cr_irq(int hw) {
+  switch (hw) {
+    case 0 ... 31: return 100 + hw;
+    case 32 ... 63: return 200 + hw;
+    default: return -1;
+  }
+}
+static int cr_neg(int x) {
+  switch (x) {
+    case -5 ... -1: return -1;
+    case 0: return 0;
+    case 1 ... 5: return 1;
+    default: return 9;
+  }
+}
+static int cr_char(char c) {
+  switch (c) {
+    case 'a' ... 'f': return 10;
+    case '0' ... '9': return 20;
+    default: return 0;
+  }
+}
+static int cr_uns(unsigned u) {
+  switch (u) {
+    case 0 ... 3: return 1;
+    case 0xfffffffeu ... 0xffffffffu: return 2;
+    default: return 0;
+  }
+}
+static int cr_const10(void) {
+  int r;
+  switch (10) {
+    case 0 ... 20: r = 1; break;
+    case 21 ... 30: r = 2; break;
+    default: r = 3; break;
+  }
+  return r;
+}
+static int cr_const25(void) {
+  int r;
+  switch (25) {
+    case 0 ... 20: r = 1; break;
+    case 21 ... 30: r = 2; break;
+    default: r = 3; break;
+  }
+  return r;
+}
+
+#define TYPE_IS_LL(t) __builtin_types_compatible_p(t, long long)
+#define SC_LONG(t, a) __typeof__(__builtin_choose_expr(TYPE_IS_LL(t), 0LL, 0L)) a
+static unsigned long sc_test(SC_LONG(unsigned long, a), SC_LONG(long long, b)) {
+  return ((unsigned long)a >> 4) ^ (unsigned long)b;
+}
+static int sz_choose(void) {
+  __typeof__(__builtin_choose_expr(1, 0LL, 0)) x;
+  __typeof__(__builtin_choose_expr(0, 0LL, 0)) y;
+  __typeof__(__builtin_choose_expr(1, (int *)0, (char *)0)) p;
+  return (int)(sizeof(x) * 100 + sizeof(y) * 10 + sizeof(p));
+}
+
+struct cg_sd { int flags; };
+struct cg_rq { char pad[64]; struct cg_sd *sd; };
+static struct cg_rq cg_rq_slots[2];
+static struct cg_sd cg_target_sd;
+#define CG_RELOC_HIDE(ptr, off) ({ unsigned long __ptr; __asm__("" : "=r"(__ptr) : "0"(ptr)); (typeof(ptr))(__ptr + (off)); })
+#define CG_SHIFT_PERCPU_PTR(__p, __offset) CG_RELOC_HIDE((typeof(*(__p)) *)(__p), (__offset))
+#define cg_per_cpu_ptr(ptr, cpu) ({ const void *__vpp_verify = (typeof((ptr) + 0))0; (void)__vpp_verify; CG_SHIFT_PERCPU_PTR((ptr), (unsigned long)(cpu) * sizeof(struct cg_rq)); })
+#define cg_cpu_rq(cpu) (&(*cg_per_cpu_ptr(&cg_rq_slots[0], (cpu))))
+#define CG_UNQUAL_SCALAR_TYPEOF(x) typeof(_Generic((x), char:(char)0, signed char:(signed char)0, unsigned char:(unsigned char)0, short:(short)0, unsigned short:(unsigned short)0, int:(int)0, unsigned int:(unsigned int)0, long:(long)0, unsigned long:(unsigned long)0, long long:(long long)0, unsigned long long:(unsigned long long)0, default:(x)))
+#define CG_READ_ONCE(x) (*(const volatile CG_UNQUAL_SCALAR_TYPEOF(x) *)&(x))
+static struct cg_sd *cg_read_complex(int cpu) {
+  return (struct cg_sd *)CG_READ_ONCE((cg_cpu_rq(cpu))->sd);
+}
+static int cg_size_complex(int cpu) {
+  return (int)sizeof(__typeof__((cg_cpu_rq(cpu))->sd));
+}
+
+int main(void) {
+  int fails = 0;
+  int arr[4] = { 1, 2, 3, 4 };
+  arg_t u; u.ip = arr;
+  if (sum_first(arr, 4) != 10) fails++;
+  if (sum_first(u, 4) != 10) fails++;
+  for (int hw = -1; hw <= 64; hw++) {
+    int exp = (hw >= 0 && hw <= 31) ? 100 + hw :
+              (hw >= 32 && hw <= 63) ? 200 + hw : -1;
+    if (cr_irq(hw) != exp) fails++;
+  }
+  for (int x = -7; x <= 8; x++) {
+    int exp = (x >= -5 && x <= -1) ? -1 : x == 0 ? 0 :
+              (x >= 1 && x <= 5) ? 1 : 9;
+    if (cr_neg(x) != exp) fails++;
+  }
+  for (int c = 0; c < 128; c++) {
+    int exp = (c >= 'a' && c <= 'f') ? 10 :
+              (c >= '0' && c <= '9') ? 20 : 0;
+    if (cr_char((char)c) != exp) fails++;
+  }
+  if (cr_uns(0) != 1 || cr_uns(3) != 1 || cr_uns(4) != 0 || cr_uns(555) != 0) fails++;
+  if (cr_uns(0xfffffffdu) != 0 || cr_uns(0xfffffffeu) != 2 || cr_uns(0xffffffffu) != 2) fails++;
+  if (cr_const10() != 1 || cr_const25() != 2) fails++;
+  unsigned long a = 0x123456789abcdef0UL;
+  long long b = 0x0fedcba987654321LL;
+  unsigned long got = sc_test(a, b);
+  unsigned long want = (a >> 4) ^ (unsigned long)b;
+  if (got != want) fails++;
+  if (sz_choose() != 848) fails++;
+  cg_rq_slots[1].sd = &cg_target_sd;
+  if (cg_size_complex(1) != 8) fails++;
+  if (cg_read_complex(1) != &cg_target_sd) fails++;
+  printf("TEST29 fails=%d got=%lx want=%lx sz=%d\n", fails, got, want, sz_choose());
+  return fails != 0;
+}
+)C"), "t29: write native source");
+        CmdResult comp = run_cmd(sh_quote(cli) + " " + sh_quote(src) + " -o " + sh_quote(exe) + " 2>&1");
+        check(comp.exit_code == 0, "t29: native compile/link ok: " + comp.output);
+        if (comp.exit_code == 0) {
+            CmdResult run = run_cmd(sh_quote(exe) + " 2>&1");
+            check(run.exit_code == 0, "t29: native run exit 0: " + run.output);
+            check(run.output.find("TEST29 fails=0") != std::string::npos,
+                  "t29: transparent_union/case-range/choose_expr native match: " + run.output);
+            check(run.output.find("sz=848") != std::string::npos,
+                  "t29: choose_expr typeof widths (8/4/8) intact: " + run.output);
+        }
+    }
+
+    {
+        std::string src = dir + "/t29_linux_abi_elf64.c";
+        std::string obj = dir + "/t29_linux_abi_elf64.o";
+        check(write_text(src, R"C(
+typedef union {
+  int *ip;
+  long *lp;
+} arg_t __attribute__((__transparent_union__));
+int sum_first_elf(arg_t a, int n) {
+  int s = 0;
+  for (int i = 0; i < n; i++) s += a.ip[i];
+  return s;
+}
+int cr_irq_elf(int hw) {
+  switch (hw) {
+    case 0 ... 31: return 100 + hw;
+    case 32 ... 63: return 200 + hw;
+    default: return -1;
+  }
+}
+int cr_neg_elf(int x) {
+  switch (x) {
+    case -5 ... -1: return -1;
+    case 0: return 0;
+    case 1 ... 5: return 1;
+    default: return 9;
+  }
+}
+#define TYPE_IS_LL(t) __builtin_types_compatible_p(t, long long)
+#define SC_LONG(t, a) __typeof__(__builtin_choose_expr(TYPE_IS_LL(t), 0LL, 0L)) a
+unsigned long sc_test_elf(SC_LONG(unsigned long, a), SC_LONG(long long, b)) {
+  return ((unsigned long)a >> 4) ^ (unsigned long)b;
+}
+int sz_choose_elf(void) {
+  __typeof__(__builtin_choose_expr(1, 0LL, 0)) x;
+  __typeof__(__builtin_choose_expr(0, 0LL, 0)) y;
+  return (int)(sizeof(x) * 100 + sizeof(y) * 10);
+}
+struct cg_sd_elf { int flags; };
+struct cg_rq_elf { char pad[64]; struct cg_sd_elf *sd; };
+static struct cg_rq_elf cg_rq_elf_slots[2];
+#define CG_RELOC_HIDE(ptr, off) ({ unsigned long __ptr; __asm__("" : "=r"(__ptr) : "0"(ptr)); (typeof(ptr))(__ptr + (off)); })
+#define CG_SHIFT_PERCPU_PTR(__p, __offset) CG_RELOC_HIDE((typeof(*(__p)) *)(__p), (__offset))
+#define cg_per_cpu_ptr_elf(ptr, cpu) ({ const void *__vpp_verify = (typeof((ptr) + 0))0; (void)__vpp_verify; CG_SHIFT_PERCPU_PTR((ptr), (unsigned long)(cpu) * sizeof(struct cg_rq_elf)); })
+#define cg_cpu_rq_elf(cpu) (&(*cg_per_cpu_ptr_elf(&cg_rq_elf_slots[0], (cpu))))
+#define CG_UNQUAL_SCALAR_TYPEOF(x) typeof(_Generic((x), char:(char)0, signed char:(signed char)0, unsigned char:(unsigned char)0, short:(short)0, unsigned short:(unsigned short)0, int:(int)0, unsigned int:(unsigned int)0, long:(long)0, unsigned long:(unsigned long)0, long long:(long long)0, unsigned long long:(unsigned long long)0, default:(x)))
+#define CG_READ_ONCE(x) (*(const volatile CG_UNQUAL_SCALAR_TYPEOF(x) *)&(x))
+struct cg_sd_elf *cg_read_complex_elf(int cpu) {
+  return (struct cg_sd_elf *)CG_READ_ONCE((cg_cpu_rq_elf(cpu))->sd);
+}
+int cg_size_complex_elf(int cpu) {
+  return (int)sizeof(__typeof__((cg_cpu_rq_elf(cpu))->sd));
+}
+)C"), "t29: write ELF64 source");
+        CmdResult ec = run_cmd(sh_quote(cli) + " --target=aarch64-elf -ffreestanding -mgeneral-regs-only -nostdinc -c " +
+                               sh_quote(src) + " -o " + sh_quote(obj) + " 2>&1");
+        check(ec.exit_code == 0, "t29: ELF64 compile ok: " + ec.output);
+        if (ec.exit_code == 0) {
+            CmdResult fi = run_cmd("file " + sh_quote(obj) + " 2>&1");
+            check(fi.output.find("ELF 64-bit LSB relocatable, ARM aarch64") != std::string::npos,
+                  "t29: ELF64 AArch64 object verified: " + fi.output);
+            const bool have_elf_readelf = (access("/opt/homebrew/bin/aarch64-elf-readelf", X_OK) == 0);
+            if (have_elf_readelf) {
+                CmdResult re = run_cmd("/opt/homebrew/bin/aarch64-elf-readelf -sW " + sh_quote(obj) + " 2>&1");
+                check(re.exit_code == 0, "t29: readelf -sW ELF64 object: " + re.output);
+                check(readelf_sym_line_has(re.output, "sum_first_elf", " FUNC ") &&
+                      readelf_sym_line_has(re.output, "cr_irq_elf", " FUNC ") &&
+                      readelf_sym_line_has(re.output, "cr_neg_elf", " FUNC ") &&
+                      readelf_sym_line_has(re.output, "sc_test_elf", " FUNC ") &&
+                      readelf_sym_line_has(re.output, "sz_choose_elf", " FUNC ") &&
+                      readelf_sym_line_has(re.output, "cg_read_complex_elf", " FUNC ") &&
+                      readelf_sym_line_has(re.output, "cg_size_complex_elf", " FUNC "),
+                      "t29: ELF64 regression functions emitted: " + re.output);
+            }
+        }
+    }
+    if (g_fail == fails_before) {
+        printf("  Test 29: PASS (transparent_union ABI, GNU case ranges, choose_expr typeof, native + ELF64)\n");
+    }
+}
+
 static void run_benchmark() {
     printf("\n=== Test 5: Full-Compiler Apple M4 Benchmark ===\n");
     run_bench_batch(100);
@@ -3869,6 +4360,9 @@ int main(int argc, char** argv) {
     run_test24_clit_incomplete_array_e2e();
     run_test25_brace_elision_e2e();
     run_test26_overflow_flex_e2e();
+    run_test27_auto_var_init_e2e();
+    run_test28_typeof_array_dim_e2e();
+    run_test29_linux_abi_regressions_e2e();
     printf("\nPhase 3C RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

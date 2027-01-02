@@ -191,7 +191,8 @@ bool gpucc_compile_metal(
 
         // ---------------- Stage 3: GPU Decl Pass (3B) ----------------
         uint32_t opts_flags = (opts.unsigned_char ? 1u : 0u) | (opts.emit_elf64 ? 2u : 0u) |
-                              (opts.pic ? 4u : 0u) | (opts.general_regs_only ? 8u : 0u);
+                              (opts.pic ? 4u : 0u) | (opts.general_regs_only ? 8u : 0u) |
+                              (opts.auto_var_init_zero ? 16u : 0u);
         std::string err;
         if (!run_gpu_decl_pass_metal(ts, d_tus, num_tus, decl,
                                      &prof.decl_gpu_ms, &prof.decl_wall_ms, &err, opts_flags)) {

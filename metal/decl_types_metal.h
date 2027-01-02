@@ -87,7 +87,8 @@ struct TypeRec {
     uint8_t  is_complete;    // offset 31
     uint8_t  is_packed;      // offset 32
     uint8_t  is_const;       // offset 33
-    uint8_t  _pad1[2];       // offset 34
+    uint8_t  is_transparent; // offset 34 (__attribute__((transparent_union)))
+    uint8_t  _pad1;          // offset 35
 };
 static_assert(sizeof(TypeRec) == 36, "TypeRec layout mismatch");
 static_assert(offsetof(TypeRec, size) == 4, "TypeRec size offset");

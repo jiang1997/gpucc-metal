@@ -24,6 +24,9 @@ struct GpuccCompileOptions {
     bool pic = false;
     bool nostdinc = false;
     bool general_regs_only = false;
+    // -ftrivial-auto-var-init=zero: zero-initialize every automatic local
+    // (including padding holes and uninitialized scalars/aggregates).
+    bool auto_var_init_zero = false;
     std::vector<std::string> link_args;
 };
 

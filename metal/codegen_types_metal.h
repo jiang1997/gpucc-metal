@@ -106,7 +106,7 @@ struct CgJobSlice {
     uint32_t error_tok;       // 156
     uint32_t overflow_flags;  // 160
     uint32_t has_vla;         // 164
-    uint32_t opts_flags;      // 168 (bit0 = -funsigned-char)
+    uint32_t opts_flags;      // 168 (bit0=unsigned-char bit1=elf64 bit2=pic bit3=general-regs-only bit4=auto-var-init=zero)
 };
 static_assert(sizeof(CgJobSlice) == 172, "CgJobSlice layout mismatch");
 

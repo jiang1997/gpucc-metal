@@ -91,6 +91,7 @@ int main(int argc, char** argv) {
     bool pic = false;
     bool nostdinc = false;
     bool general_regs_only = false;
+    bool auto_var_init_zero = false;
     bool outdir_tree = false;
     std::string outdir;
     std::vector<std::string> user_inc;
@@ -106,6 +107,9 @@ int main(int argc, char** argv) {
         if (a == "-fsigned-char") { unsigned_char = false; char_signed_explicit = true; continue; }
         if (a == "-fPIC" || a == "-fpic") { pic = true; continue; }
         if (a == "-fno-pic" || a == "-fno-pie") { pic = false; continue; }
+        if (a == "-ftrivial-auto-var-init=zero") { auto_var_init_zero = true; continue; }
+        if (a == "-ftrivial-auto-var-init=uninitialized" ||
+            a == "-ftrivial-auto-var-init=pattern") { auto_var_init_zero = false; continue; }
         if (a == "-melf64" || a == "--target=aarch64-elf" || a == "--target=aarch64-linux-gnu" ||
             a == "--target=aarch64-none-elf") { emit_elf64 = true; continue; }
         if (a == "-nostdinc") { nostdinc = true; continue; }
@@ -175,6 +179,7 @@ int main(int argc, char** argv) {
     opts.pic = pic;
     opts.nostdinc = nostdinc;
     opts.general_regs_only = general_regs_only;
+    opts.auto_var_init_zero = auto_var_init_zero;
     opts.include_dirs = user_inc;
     if (!nostdinc) {
         if (!emit_elf64) opts.include_dirs.push_back(std::string(METAL_SRC_DIR) + "/include_darwin");

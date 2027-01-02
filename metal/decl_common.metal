@@ -82,7 +82,8 @@ struct TypeRec {
     uchar  is_complete;
     uchar  is_packed;
     uchar  is_const;
-    uchar  _pad1[2];
+    uchar  is_transparent;
+    uchar  _pad1;
 };
 static_assert(sizeof(TypeRec) == 36, "TypeRec layout");
 
@@ -681,8 +682,8 @@ inline void tu_init_builtin_types(device TypeRec* types) {
         t.is_complete = 1u;
         t.is_packed = 0u;
         t.is_const = 0u;
-        t._pad1[0] = 0u;
-        t._pad1[1] = 0u;
+        t.is_transparent = 0u;
+        t._pad1 = 0u;
         types[i] = t;
     }
     // void: size 0, align 1, incomplete-ish but usable for pointers
@@ -793,8 +794,8 @@ inline uint tu_alloc_type(DeclTuSlice* sl, device TypeRec* types, uchar kind) {
     t.is_complete = 1u;
     t.is_packed = 0u;
     t.is_const = 0u;
-    t._pad1[0] = 0u;
-    t._pad1[1] = 0u;
+    t.is_transparent = 0u;
+    t._pad1 = 0u;
     types[id] = t;
     sl->num_types = id + 1u;
     return id;
